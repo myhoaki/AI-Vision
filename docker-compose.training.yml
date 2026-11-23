@@ -14,4 +14,3 @@ services:
       - ../container-labeler/data/server_dataset/container_images_verified:/dataset:ro
       - ../container-labeler/data:/labeler-data:ro
       - ./runs:/runs
-      - ./experiments/container-count-yolo-crops-0cb261aa-v1:/app/experiments/container-count-yolo-crops-0cb261aa-v1:ro

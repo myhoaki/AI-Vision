@@ -225,6 +225,128 @@ class CheckpointRunTests(unittest.TestCase):
         finally:
             main.OBSERVABILITY_ONLY = previous
 
+    def test_completed_onnx_exports_are_listed_and_both_onnx_formats_decode(self):
+        import numpy as np
+
+        job_id = "8" * 32
+        self.make_run(job_id, "completed", baseModel="yolo26n.pt", datasetSource="casting_holes")
+        export_id = "9" * 32
+        export_dir = main.RUNS_DIR / "exports" / export_id
+        export_dir.mkdir(parents=True)
+        (export_dir / "model.onnx").write_bytes(b"fake-onnx")
+        (main.RUNS_DIR / "exports" / f"{export_id}.json").write_text(json.dumps({
+            "id": export_id,
+            "checkpointId": f"{job_id}-best",
+            "status": "completed",
+            "imageSize": 640,
+            "dynamic": False,
+            "opset": 17,
+            "createdAt": "2026-11-21T00:00:00+00:00",
+            "updatedAt": "2026-11-21T00:01:00+00:00",
+        }))
+
+        previous_inference_env = main.os.environ.get("INFERENCE_MODEL_PATH")
+        missing_default = Path(self.temp.name) / "missing-best.onnx"
+        main.os.environ["INFERENCE_MODEL_PATH"] = str(missing_default)
+        try:
+            models = main.list_onnx_models()
+            self.assertEqual(len(models), 1)
+            self.assertEqual(models[0]["id"], export_id)
+            self.assertEqual(models[0]["datasetSource"], "casting_holes")
+            self.assertIn("Casting holes", models[0]["name"])
+            self.assertIn("640px", models[0]["name"])
+        finally:
+            if previous_inference_env is None:
+                main.os.environ.pop("INFERENCE_MODEL_PATH", None)
+            else:
+                main.os.environ["INFERENCE_MODEL_PATH"] = previous_inference_env
+
+        # End-to-end YOLO26 export format (1, 300, 6) -> [x1, y1, x2, y2, score, class_id]
+        raw_end2end = np.zeros((1, 300, 6), dtype=np.float32)
+        raw_end2end[0, 0] = [10.0, 20.0, 110.0, 220.0, 0.90, 0.0]
+        raw_end2end[0, 1] = [5.0, 5.0, 45.0, 45.0, 0.15, 0.0]
+        decoded = main.decode_onnx_output(raw_end2end, scale=0.5, width=400, height=600, confidence=0.25, max_det=10)
+        self.assertEqual(len(decoded), 1)
+        self.assertAlmostEqual(float(decoded[0][0]), 20.0, places=3)
+        self.assertAlmostEqual(float(decoded[0][1]), 40.0, places=3)
+        self.assertAlmostEqual(float(decoded[0][2]), 220.0, places=3)
+        self.assertAlmostEqual(float(decoded[0][3]), 440.0, places=3)
+        self.assertAlmostEqual(float(decoded[0][4]), 0.90, places=4)
+
+    def test_onnx_inference_supports_casting_hole_crops_and_offsets(self):
+        import io
+        from unittest import mock
+        from fastapi.testclient import TestClient
+        from PIL import Image
+        import numpy as np
+
+        image_bytes = io.BytesIO()
+        Image.new("RGB", (400, 300), color=(128, 128, 128)).save(image_bytes, format="PNG")
+        image_bytes.seek(0)
+
+        class FakeInput:
+            name = "images"
+            shape = (1, 3, 640, 640)
+
+        class FakeSession:
+            def __init__(self, output):
+                self.output = output
+
+            def get_inputs(self):
+                return [FakeInput()]
+
+            def run(self, *_args):
+                return [self.output]
+
+        # Container box at (100, 50, 200, 150) inside 400x300 image;
+        # cropPadding=0.04 pads 4px each side -> crop origin (96, 46).
+        # Casting hole detected inside crop at (10, 12, 20, 24) -> full image (106, 58, 116, 70).
+        container_raw = np.zeros((1, 300, 6), dtype=np.float32)
+        scale_full = min(640 / 400, 640 / 300)
+        container_raw[0, 0] = [100 * scale_full, 50 * scale_full, 200 * scale_full, 150 * scale_full, 0.92, 0.0]
+
+        crop_w, crop_h = 108, 108
+        scale_crop = min(640 / crop_w, 640 / crop_h)
+        casting_raw = np.zeros((1, 300, 6), dtype=np.float32)
+        casting_raw[0, 0] = [10 * scale_crop, 12 * scale_crop, 20 * scale_crop, 24 * scale_crop, 0.88, 0.0]
+
+        container_desc = {"id": "default", "name": "best.onnx · Container-Inference", "imageSize": 640, "datasetSource": "container_detector"}
+        casting_desc = {"id": "c" * 32, "name": "Casting holes · YOLO26N best.pt", "imageSize": 640, "datasetSource": "casting_holes"}
+
+        def fake_load(model_id=None):
+            if model_id == "c" * 32:
+                return Path("/tmp/casting.onnx"), FakeSession(casting_raw), casting_desc
+            if model_id in (None, "default"):
+                return Path("/tmp/container.onnx"), FakeSession(container_raw), container_desc
+            raise HTTPException(404, "Selected ONNX model not found")
+
+        client = TestClient(main.app)
+        with mock.patch.object(main, "load_inference_session", side_effect=fake_load):
+            resp = client.post(
+                f"/api/inference?modelId=default&castingModelId={'c' * 32}&confidence=0.25&max_det=10",
+                files={"file": ("test.png", image_bytes.getvalue(), "image/png")},
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            data = resp.json()
+            self.assertEqual(data["count"], 1)
+            self.assertEqual(data["boxes"][0]["className"], "container")
+            self.assertEqual(data["castingHoles"]["count"], 1)
+            self.assertTrue(data["castingHoles"]["detected"])
+            self.assertEqual(data["castingHoles"]["containersProcessed"], 1)
+            hole = data["castingHoles"]["boxes"][0]
+            self.assertEqual(hole["className"], "casting_hole")
+            self.assertEqual(hole["containerIndex"], 1)
+            self.assertAlmostEqual(hole["x1"], 106.0, delta=1.5)
+            self.assertAlmostEqual(hole["y1"], 58.0, delta=1.5)
+            self.assertAlmostEqual(hole["x2"], 116.0, delta=1.5)
+            self.assertAlmostEqual(hole["y2"], 70.0, delta=1.5)
+
+            bad = client.post(
+                "/api/inference?modelId=default&castingModelId=missing",
+                files={"file": ("test.png", image_bytes.getvalue(), "image/png")},
+            )
+            self.assertEqual(bad.status_code, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

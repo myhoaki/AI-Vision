@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 ACTIVE = {"queued", "preparing", "running", "evaluating"}
-PIPELINES = {"yolo": "jobs", "classifier": "classifiers/jobs"}
+PIPELINES = {"yolo": "jobs"}
 _UNSET = object()
 
 

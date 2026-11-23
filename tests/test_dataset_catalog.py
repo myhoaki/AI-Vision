@@ -43,14 +43,6 @@ class SharedDatasetCatalogTests(unittest.TestCase):
         (main.DATASET_ROOT / "labels" / f"{image.stem}.txt").write_text(label)
         return image
 
-    def add_count_label(self, name, count, path=None):
-        db = sqlite3.connect(main.LABELER_DB)
-        annotation_path = path or f"crop-{name}"
-        db.execute("INSERT INTO text_annotations VALUES ('verified',?,?,1)", (annotation_path, f"images/{name}"))
-        db.execute("INSERT INTO container_counts VALUES ('verified',?,?)", (annotation_path, count))
-        db.commit()
-        db.close()
-
     def test_hash_catalog_deduplicates_bytes_and_keeps_group_splits(self):
         self.add_image("truck-a.jpg", b"same-bytes")
         self.add_image("truck-a_cropped.jpg", b"same-bytes")
@@ -86,20 +78,6 @@ class SharedDatasetCatalogTests(unittest.TestCase):
         self.assertEqual(sum(version), 4)
         self.assertEqual(run_ref[0], diagnostics["datasetVersionId"])
 
-    def test_server_classifier_manifest_links_original_images_without_copying(self):
-        self.add_image("one.jpg", b"one", "0 0.5 0.5 0.4 0.4\n")
-        self.add_image("two.jpg", b"two", "0 0.3 0.3 0.2 0.2\n0 0.7 0.7 0.2 0.2\n")
-        self.add_count_label("one.jpg", 2)
-        self.add_count_label("two.jpg", 1)
-        manifest = main.prepare_server_classifier_dataset()
-        self.assertEqual(manifest["imageCount"], 2)
-        self.assertEqual(manifest["classCounts"], {"1_container": 1, "2_containers": 1})
-        self.assertEqual(manifest["labelSource"], "container_images_verified")
-        paths = list(Path(manifest["path"]).glob("*/*.jpg"))
-        self.assertEqual(len(paths), 2)
-        self.assertTrue(all(path.is_symlink() for path in paths))
-        self.assertEqual({path.resolve() for path in paths}, set((main.DATASET_ROOT / "images").glob("*.jpg")))
-
     def test_annotation_revisions_and_inactive_source_paths_are_preserved(self):
         image = self.add_image("truck-a.jpg", b"a")
         first = main.sync_dataset_catalog()
@@ -133,30 +111,10 @@ class SharedDatasetCatalogTests(unittest.TestCase):
         self.add_image("one.jpg", b"one", "0 0.5 0.5 0.3 0.3\n")
         self.add_image("two.jpg", b"two", "0 0.3 0.3 0.2 0.2\n0 0.7 0.7 0.2 0.2\n")
         self.add_image("many.jpg", b"many", "0 0.2 0.2 0.1 0.1\n0 0.4 0.4 0.1 0.1\n0 0.6 0.6 0.1 0.1\n")
-        self.add_count_label("one.jpg", 2)
-        self.add_count_label("two.jpg", 1)
         result = main.datasets_summary()
         self.assertEqual(result["sharedOriginalImages"], 3)
         self.assertEqual(result["models"]["containerDetector"]["trainingSamples"], 3)
-        self.assertEqual(result["models"]["containerCountClassifier"]["trainingSamples"], 2)
-        self.assertEqual(result["models"]["containerCountClassifier"]["excluded"], 1)
-        self.assertEqual(result["models"]["containerCountClassifier"]["derivedSamples"], 0)
-
-    def test_verified_source_count_overrides_conflicting_crop_counts(self):
-        db = sqlite3.connect(main.LABELER_DB)
-        db.execute("ALTER TABLE text_annotations ADD COLUMN cached_crop_path TEXT")
-        db.execute("CREATE TABLE source_container_counts(source_path TEXT, container_count INTEGER)")
-        db.execute("INSERT INTO text_annotations VALUES ('verified','crop-1','images/truck.jpg',1,'crop-1.png')")
-        db.execute("INSERT INTO text_annotations VALUES ('verified','crop-2','images/truck.jpg',1,'crop-2.png')")
-        db.execute("INSERT INTO container_counts VALUES ('verified','crop-1',1)")
-        db.execute("INSERT INTO container_counts VALUES ('verified','crop-2',2)")
-        db.execute("INSERT INTO source_container_counts VALUES ('images/truck.jpg',2)")
-        db.commit()
-        db.close()
-
-        result = main.server_container_count_labels(required=True)
-        self.assertEqual(result["labels"]["images/truck.jpg"], 2)
-        self.assertNotIn("images/truck.jpg", result["conflicts"])
+        self.assertNotIn("containerCountClassifier", result["models"])
 
 
 if __name__ == "__main__":

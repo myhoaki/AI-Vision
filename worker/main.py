@@ -33,7 +33,7 @@ def save_job(path: Path, job: dict[str, Any]) -> None:
 
 def heartbeat_loop() -> None:
     registry = {"workerId": WORKER_ID, "pid": os.getpid(), "containerId": os.getenv("HOSTNAME", "unknown"),
-                "startedAt": training_runtime.utc_now(), "pipelines": ["yolo", "classifier"]}
+                "startedAt": training_runtime.utc_now(), "pipelines": ["yolo"]}
     while not shutdown.wait(HEARTBEAT_SECONDS):
         registry["heartbeatAt"] = training_runtime.utc_now()
         job_queue.atomic_json(registry_path, registry)
@@ -96,8 +96,6 @@ def execute_job(pipeline: str, metadata: Path, owner: dict[str, Any]) -> None:
                 ("epochs", "imageSize", "batch", "baseModel", "initMode", "checkpointId")}
             request = training_runtime.TrainRequest(**request_data)
             training_runtime.train_worker(job_id, request)
-        elif pipeline == "classifier":
-            training_runtime.classifier_worker(job_id)
         else:
             raise ValueError(f"Unsupported pipeline {pipeline}")
         final = read_job(metadata)
@@ -188,10 +186,10 @@ def main() -> None:
     registry_path.parent.mkdir(parents=True, exist_ok=True)
     job_queue.atomic_json(registry_path, {"workerId": WORKER_ID, "pid": os.getpid(),
         "containerId": os.getenv("HOSTNAME", "unknown"), "startedAt": training_runtime.utc_now(),
-        "heartbeatAt": training_runtime.utc_now(), "pipelines": ["yolo", "classifier"]})
+        "heartbeatAt": training_runtime.utc_now(), "pipelines": ["yolo"]})
     heartbeat.start()
     threads = [threading.Thread(target=pipeline_loop, args=(name,), name=f"{name}-worker")
-               for name in ("yolo", "classifier")]
+               for name in ("yolo",)]
     for thread in threads:
         thread.start()
     try:

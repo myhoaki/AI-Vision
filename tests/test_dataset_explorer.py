@@ -57,51 +57,36 @@ class DatasetExplorerTests(unittest.TestCase):
         searched = main.dataset_explorer_detection(search="B.")
         self.assertEqual([row["filename"] for row in searched["items"]], ["b.jpg"])
 
-    def test_classifier_view_uses_verified_server_labels_without_dataset_selection(self):
-        one = self.image("images/one.jpg")
-        two = self.image("images/two.jpg")
-        (main.DATASET_ROOT / "labels" / "one.txt").write_text("0 0.5 0.5 0.2 0.2\n")
-        (main.DATASET_ROOT / "labels" / "two.txt").write_text("0 0.3 0.3 0.2 0.2\n0 0.7 0.7 0.2 0.2\n")
-        db = sqlite3.connect(main.LABELER_DB)
-        db.execute("INSERT INTO text_annotations VALUES ('verified','one-crop','images/one.jpg',1)")
-        db.execute("INSERT INTO container_counts VALUES ('verified','one-crop',2)")
-        db.execute("INSERT INTO text_annotations VALUES ('verified','two-crop','images/two.jpg',1)")
-        db.execute("INSERT INTO container_counts VALUES ('verified','two-crop',1)")
-        db.commit()
-        db.close()
-
-        data = main.dataset_explorer_classification(label="2", pageSize=1)
-        self.assertEqual(data["dataset"]["id"], "server-verified")
-        self.assertEqual(data["stats"]["totalImages"], 2)
-        self.assertEqual(data["stats"]["oneContainer"], 1)
-        self.assertEqual(data["stats"]["twoContainers"], 1)
-        self.assertEqual(data["items"][0]["path"], "images/one.jpg")
-        self.assertEqual(Path(main.dataset_explorer_classification_file("server-verified", "images/one.jpg").path), one)
-
-        # The classifier image-level count is independent of YOLO box count.
-        detection = main.dataset_explorer_detection()
-        self.assertEqual(detection["stats"]["totalBoxes"], 3)
-        self.assertEqual(main.dataset_explorer_classification(label="1")["items"][0]["path"], "images/two.jpg")
-
     def test_filename_direction_filter_matches_left_right_and_top_case_insensitively(self):
         filenames = ["crate-LEFT.jpg", "crate-right.jpg", "crate-top.jpg"]
         for filename in filenames:
             self.image(f"images/{filename}")
-        db = sqlite3.connect(main.LABELER_DB)
-        for index, filename in enumerate(filenames):
-            crop = f"crop-{index}"
-            db.execute("INSERT INTO text_annotations VALUES ('verified',?,?,1)", (crop, f"images/{filename}"))
-            db.execute("INSERT INTO container_counts VALUES ('verified',?,?)", (crop, index % 2 + 1))
-        db.commit()
-        db.close()
 
         for direction in ("left", "right", "top"):
             detection = main.dataset_explorer_detection(nameDirection=direction)
-            classification = main.dataset_explorer_classification(nameDirection=direction)
             self.assertEqual(len(detection["items"]), 1)
-            self.assertEqual(len(classification["items"]), 1)
             self.assertIn(direction, detection["items"][0]["filename"].casefold())
-            self.assertIn(direction, classification["items"][0]["filename"].casefold())
+
+    def test_explorer_cache_invalidates_on_new_file_and_thumbnails_resize(self):
+        from PIL import Image
+
+        img_path = main.DATASET_ROOT / "images" / "large.jpg"
+        Image.new("RGB", (1600, 900), color=(30, 120, 60)).save(img_path, format="JPEG")
+        (main.DATASET_ROOT / "labels" / "large.txt").write_text("0 0.5 0.5 0.4 0.4\n")
+
+        first = main.dataset_explorer_detection(page=1, pageSize=50)
+        self.assertEqual(first["total"], 1)
+        # Adding a new image updates directory mtime and invalidates the index cache.
+        self.image("images/second.jpg")
+        second = main.dataset_explorer_detection(page=1, pageSize=50)
+        self.assertEqual(second["total"], 2)
+
+        full_resp = main.dataset_file("images/large.jpg")
+        self.assertEqual(Path(full_resp.path).resolve(), img_path.resolve())
+        thumb_resp = main.dataset_file("images/large.jpg", thumb=True)
+        self.assertNotEqual(Path(thumb_resp.path).resolve(), img_path.resolve())
+        with Image.open(thumb_resp.path) as thumb_img:
+            self.assertLessEqual(max(thumb_img.size), 480)
 
 
 if __name__ == "__main__":

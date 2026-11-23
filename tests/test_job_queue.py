@@ -24,18 +24,17 @@ def test_job_creation_and_pending_order(tmp_path: Path):
 def test_only_one_worker_can_claim_a_pipeline(tmp_path: Path):
     queue = tmp_path / "runs"
     with ThreadPoolExecutor(max_workers=2) as pool:
-        claims = list(pool.map(lambda name: job_queue.claim_pipeline(queue, "classifier", name), ["w1", "w2"]))
+        claims = list(pool.map(lambda name: job_queue.claim_pipeline(queue, "yolo", name), ["w1", "w2"]))
     assert sum(claim is not None for claim in claims) == 1
     winner = next(claim for claim in claims if claim is not None)
-    job_queue.release_claim(queue, "classifier", winner["workerId"])
-    assert job_queue.claim_pipeline(queue, "classifier", "w3") is not None
+    job_queue.release_claim(queue, "yolo", winner["workerId"])
+    assert job_queue.claim_pipeline(queue, "yolo", "w3") is not None
 
 
-def test_pipeline_claims_are_independent_and_cancel_is_separate(tmp_path: Path):
+def test_pipeline_claims_and_cancel_markers_are_separate(tmp_path: Path):
     queue = tmp_path / "runs"
     yolo = job_queue.claim_pipeline(queue, "yolo", "worker")
-    classifier = job_queue.claim_pipeline(queue, "classifier", "worker")
-    assert yolo and classifier
+    assert yolo
     job_dir = queue / "jobs" / ("a" * 32)
     job_dir.mkdir(parents=True)
     job_queue.request_cancel(job_dir)

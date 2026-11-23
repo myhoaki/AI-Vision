@@ -38,10 +38,13 @@ _active_training: str | None = None
 _model_lock = threading.Lock()
 _loaded_model: tuple[str, Any] | None = None
 _onnx_model_lock = threading.Lock()
-_onnx_model: tuple[str, int, Any] | None = None
+_onnx_sessions: dict[str, tuple[int, Any]] = {}
+_explorer_lock = threading.Lock()
+_explorer_cache: dict[str, Any] | None = None
+_EXPLORER_CACHE_TTL = 300.0
+_THUMB_CACHE_DIR = Path(tempfile.gettempdir()) / "ai-vision-dataset-thumbs"
 _export_lock = threading.Lock()
 _active_export: str | None = None
-_active_classifier: str | None = None
 OBSERVABILITY_ONLY = os.getenv("OBSERVABILITY_ONLY", "0").lower() in {"1", "true", "yes"}
 LABELER_DB = Path(os.getenv("LABELER_DB", "/labeler-data/container-labeler.sqlite3"))
 app = FastAPI(title="AI Vision Demo", version="1.0.0")
@@ -54,31 +57,131 @@ def inference_model_path() -> Path:
     return (ROOT.parent.parent / "Container-Inference" / "best.onnx").resolve()
 
 
-def load_inference_session() -> tuple[Path, Any]:
-    global _onnx_model
-    path = inference_model_path()
+def list_onnx_models() -> list[dict[str, Any]]:
+    models: list[dict[str, Any]] = []
+    default_path = inference_model_path()
+    if default_path.is_file():
+        models.append({
+            "id": "default",
+            "name": f"{default_path.name} · Container-Inference",
+            "filename": default_path.name,
+            "source": "container-inference",
+            "checkpointId": None,
+            "datasetSource": "container_detector",
+            "imageSize": 1280,
+            "dynamic": True,
+            "opset": 17,
+            "sizeBytes": default_path.stat().st_size,
+            "createdAt": checkpoint_timestamp(default_path),
+            "path": str(default_path),
+        })
+
+    checkpoint_lookup = {item["id"]: item for item in list_checkpoints()}
+    exports_dir = (RUNS_DIR / "exports").resolve()
+    for export in list_exports()["exports"]:
+        if export.get("status") != "completed":
+            continue
+        export_id = str(export.get("id", ""))
+        if not re.fullmatch(r"[a-f0-9]{32}", export_id):
+            continue
+        export_dir = (exports_dir / export_id).resolve()
+        onnx_path = (export_dir / "model.onnx").resolve()
+        if not onnx_path.is_relative_to(export_dir) or not onnx_path.is_file():
+            continue
+        checkpoint_id = str(export.get("checkpointId", ""))
+        cp = checkpoint_lookup.get(checkpoint_id)
+        dataset_source = export.get("datasetSource") or (cp.get("datasetSource") if cp else None)
+        checkpoint_label = export.get("checkpointName") or (cp["name"] if cp else None)
+        match = re.fullmatch(r"([a-f0-9]{32})-(best|last)", checkpoint_id)
+        if match and (not dataset_source or not checkpoint_label):
+            try:
+                source_job = read_job(match.group(1))
+                dataset_source = dataset_source or source_job.get("datasetSource") or (source_job.get("request") or {}).get("datasetSource")
+                if not checkpoint_label:
+                    base_label = Path(str(source_job.get("baseModel", "yolo"))).stem.upper()
+                    checkpoint_label = f"{base_label} {match.group(2)}.pt · {match.group(1)[:8]}"
+            except HTTPException:
+                pass
+        dataset_source = dataset_source or "container_detector"
+        checkpoint_label = checkpoint_label or (checkpoint_id[:8] if checkpoint_id else "Exported ONNX")
+        prefix = "Casting holes · " if dataset_source == "casting_holes" else ""
+        image_size = int(export.get("imageSize") or 640)
+        models.append({
+            "id": export_id,
+            "name": f"{prefix}{checkpoint_label} · {image_size}px · {export_id[:8]}",
+            "filename": onnx_path.name,
+            "source": "training-export",
+            "checkpointId": checkpoint_id or None,
+            "datasetSource": dataset_source,
+            "imageSize": image_size,
+            "dynamic": bool(export.get("dynamic")),
+            "opset": export.get("opset"),
+            "sizeBytes": onnx_path.stat().st_size,
+            "createdAt": export.get("updatedAt") or export.get("createdAt"),
+            "path": str(onnx_path),
+        })
+    return models
+
+
+def load_inference_session(model_id: str | None = None) -> tuple[Path, Any, dict[str, Any]]:
+    models = list_onnx_models()
+    if model_id:
+        descriptor = next((item for item in models if item["id"] == model_id), None)
+        if not descriptor:
+            raise HTTPException(404, "Selected ONNX model not found")
+    else:
+        if not models:
+            raise HTTPException(503, "No ONNX inference model is available")
+        descriptor = models[0]
+    path = Path(descriptor["path"])
     if not path.is_file():
         raise HTTPException(503, f"ONNX inference model is unavailable: {path.name}")
     modified = path.stat().st_mtime_ns
+    key = str(path)
     with _onnx_model_lock:
-        if _onnx_model is None or _onnx_model[0] != str(path) or _onnx_model[1] != modified:
+        cached = _onnx_sessions.get(key)
+        if cached is None or cached[0] != modified:
             try:
                 import onnxruntime as ort
-                session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+                session = ort.InferenceSession(key, providers=["CPUExecutionProvider"])
             except Exception as error:
                 raise HTTPException(503, f"Could not load ONNX inference model: {str(error)[:300]}") from error
-            _onnx_model = (str(path), modified, session)
-        return path, _onnx_model[2]
+            if len(_onnx_sessions) >= 4 and key not in _onnx_sessions:
+                _onnx_sessions.pop(next(iter(_onnx_sessions)))
+            _onnx_sessions[key] = (modified, session)
+        return path, _onnx_sessions[key][1], descriptor
 
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+IGNORED_DATASET_DIRS = {".container-labeler", "_rejected", "_annotation_backups"}
+
+
+def is_derived_crop_path(path: Path) -> bool:
+    return ".__container_box_" in path.name or any(part in IGNORED_DATASET_DIRS for part in path.parts)
+
+
+def dataset_image_root() -> Path:
+    image_root = DATASET_ROOT / "images"
+    return image_root if image_root.is_dir() else DATASET_ROOT
+
+
 def list_images() -> list[Path]:
-    if not DATASET_ROOT.is_dir():
+    image_root = dataset_image_root()
+    if not image_root.is_dir():
         return []
-    return sorted((path for path in DATASET_ROOT.rglob("*") if path.is_file() and path.suffix.lower() in SUPPORTED), key=lambda path: path.relative_to(DATASET_ROOT).as_posix().casefold())
+    return sorted(
+        (
+            path
+            for path in image_root.rglob("*")
+            if path.is_file()
+            and path.suffix.lower() in SUPPORTED
+            and not is_derived_crop_path(path.relative_to(DATASET_ROOT))
+        ),
+        key=lambda path: path.relative_to(image_root).as_posix().casefold(),
+    )
 
 
 def safe_dataset_path(relative: str) -> Path:
@@ -670,7 +773,7 @@ def open_dataset_catalog(read_only: bool = False) -> sqlite3.Connection:
 
 def migrate_legacy_training_records(db: sqlite3.Connection) -> None:
     """Keep old JSON jobs addressable while marking unrecoverable manifests explicitly."""
-    candidates = [("container_detector", RUNS_DIR / "jobs"), ("container_count_classifier", classifier_root() / "jobs")]
+    candidates = [("container_detector", RUNS_DIR / "jobs")]
     for model_key, root in candidates:
         if not root.is_dir():
             continue
@@ -709,9 +812,7 @@ def sync_dataset_catalog() -> dict[str, Any]:
 
 def _sync_dataset_catalog() -> dict[str, Any]:
     """Index the read-only original dataset; binaries remain in their source location."""
-    image_root = DATASET_ROOT / "images"
-    if not image_root.is_dir():
-        image_root = DATASET_ROOT
+    image_root = dataset_image_root()
     labels_root = DATASET_ROOT / "labels"
     now = utc_now()
     db = dataset_catalog.connect(dataset_catalog_path())
@@ -719,7 +820,7 @@ def _sync_dataset_catalog() -> dict[str, Any]:
     image_hashes: dict[str, str] = {}
     try:
         db.execute("UPDATE image_sources SET active=0 WHERE dataset_source='server dataset'")
-        for image in sorted((p for p in image_root.rglob("*") if p.is_file() and p.suffix.lower() in SUPPORTED), key=lambda p: p.as_posix().casefold()):
+        for image in list_images():
             relative = image.relative_to(DATASET_ROOT).as_posix()
             stat = image.stat()
             known = db.execute("SELECT s.image_id,s.mtime_ns,i.byte_size FROM image_sources s JOIN source_images i USING(image_id) WHERE s.source_path=?", (relative,)).fetchone()
@@ -802,7 +903,7 @@ def build_training_dataset(job_id: str) -> tuple[Path, dict[str, int], str, int,
     image_root, labels_root = DATASET_ROOT / "images", DATASET_ROOT / "labels"
     if not image_root.is_dir() or not labels_root.is_dir():
         raise ValueError("Expected a YOLO dataset with images/ and labels/ folders.")
-    images = sorted((path for path in image_root.rglob("*") if path.is_file() and path.suffix.lower() in SUPPORTED), key=lambda path: path.relative_to(image_root).as_posix().casefold())
+    images = list_images()
     if len(images) < 3:
         raise ValueError("At least three supported images are required to create train/validation/test splits.")
     catalog = sync_dataset_catalog()
@@ -1261,7 +1362,7 @@ def health():
 @app.get("/api/worker/status")
 def worker_status():
     claims = {}
-    for pipeline in ("yolo", "classifier"):
+    for pipeline in ("yolo",):
         path = job_queue.claim_path(RUNS_DIR, pipeline)
         try:
             claims[pipeline] = json.loads(path.read_text(encoding="utf-8"))
@@ -1286,7 +1387,7 @@ def worker_status():
 @app.get("/api/dataset")
 def dataset_info():
     images = list_images()
-    labels = list((DATASET_ROOT / "labels").glob("**/*.txt")) if (DATASET_ROOT / "labels").is_dir() else []
+    labels = [path for path in (DATASET_ROOT / "labels").glob("**/*.txt") if path.is_file() and not is_derived_crop_path(path.relative_to(DATASET_ROOT))] if (DATASET_ROOT / "labels").is_dir() else []
     return {"root": str(DATASET_ROOT), "imageCount": len(images), "labelCount": len(labels), "readOnly": True, "classes": ["container"], "imageSizeBytes": sum(path.stat().st_size for path in images)}
 
 
@@ -1308,13 +1409,10 @@ def datasets_summary():
         duplicate_paths = db.execute("SELECT COUNT(*) FROM image_sources s WHERE active=1 AND EXISTS (SELECT 1 FROM image_sources other WHERE other.image_id=s.image_id AND other.active=1 AND other.source_id<s.source_id)").fetchone()[0]
         split_by_group = {row["group_key"]: row["split"] for row in db.execute("SELECT group_key,split FROM split_assignments")}
         detector = {"trainingSamples": 0, "train": 0, "validation": 0, "test": 0, "excluded": 0, "derivedSamples": 0}
-        classifier = {"trainingSamples": 0, "train": 0, "validation": 0, "test": 0, "excluded": 0, "derivedSamples": 0}
-        verified_counts = server_container_count_labels()
         seen_ids=set()
-        image_root=DATASET_ROOT/"images"
-        if not image_root.is_dir(): image_root=DATASET_ROOT
-        labels_root=DATASET_ROOT/"labels"
-        for image in (p for p in image_root.rglob("*") if p.is_file() and p.suffix.lower() in SUPPORTED):
+        image_root = dataset_image_root()
+        labels_root = DATASET_ROOT / "labels"
+        for image in list_images():
             relative=image.relative_to(DATASET_ROOT).as_posix(); image_id=(catalog.get("pathIds") or {}).get(relative)
             if not image_id or image_id in seen_ids: continue
             seen_ids.add(image_id); group=image.stem.removesuffix("_cropped").casefold(); split=split_by_group.get(group,"train")
@@ -1323,24 +1421,14 @@ def datasets_summary():
             except (OSError,UnicodeError,ValueError): box_count=None
             if box_count is None: detector["excluded"]+=1
             else: detector["trainingSamples"]+=1; detector[split]+=1
-            count_label=verified_counts["labels"].get(relative)
-            if count_label in {1,2}: classifier["trainingSamples"]+=1; classifier[split]+=1
-            else: classifier["excluded"]+=1
         split_rows = {row["split"]: row["n"] for row in db.execute("SELECT split,COUNT(*) n FROM split_assignments GROUP BY split")}
         latest_versions = {}
         for row in db.execute("SELECT model_key,dataset_id,version,train_count,validation_count,test_count,excluded_count,derived_count,created_at,dataset_version_id FROM dataset_versions ORDER BY version DESC"):
             latest_versions.setdefault(row["model_key"], dict(row))
-        legacy_crop_count=0
-        for row in classifier_dataset_records():
-            if row.get("sourceType") != "server": legacy_crop_count+=int(row.get("imageCount",0) or 0)
-        classifier["derivedSamples"]=0
         return {"catalogAvailable": True, "sharedOriginalImages": unique_images, "duplicateImagePaths": duplicate_paths,
                 "persistentGroups": sum(split_rows.values()), "persistentSplits": split_rows,
-                "models": {"containerDetector": detector, "containerCountClassifier": classifier},
+                "models": {"containerDetector": detector},
                 "modelDatasets": latest_versions,
-                "legacyClassifierDatasets": sum(1 for row in classifier_dataset_records() if row.get("sourceType") != "server"),
-                "manualReconciliation": sum(1 for row in classifier_dataset_records() if row.get("sourceType") != "server"),
-                "legacyImportedSamples": legacy_crop_count,
                 "datasetDatabase": "runs/datasets/catalog.sqlite3"}
     finally:
         db.close()
@@ -1353,13 +1441,111 @@ def dataset_images(page: int = 1, pageSize: int = 30):
     return {"page": page, "pageSize": page_size, "total": len(images), "items": [path.relative_to(DATASET_ROOT).as_posix() for path in images[(page - 1) * page_size:page * page_size]]}
 
 
+def dataset_thumbnail(source: Path, max_dim: int = 480) -> Path | None:
+    try:
+        stat = source.stat()
+        key = hashlib.sha1(f"{source}:{stat.st_mtime_ns}:{stat.st_size}:{max_dim}".encode("utf-8")).hexdigest()
+        _THUMB_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        target = _THUMB_CACHE_DIR / f"{key}.jpg"
+        if target.is_file():
+            return target
+        from PIL import Image, ImageOps
+        with Image.open(source) as img:
+            try:
+                img.draft("RGB", (max_dim, max_dim))
+            except Exception:
+                pass
+            normalized = ImageOps.exif_transpose(img).convert("RGB")
+            normalized.thumbnail((max_dim, max_dim), Image.Resampling.BILINEAR)
+            tmp = _THUMB_CACHE_DIR / f".{key}.{uuid.uuid4().hex}.tmp"
+            normalized.save(tmp, format="JPEG", quality=82, optimize=False)
+            os.replace(tmp, target)
+        return target
+    except Exception:
+        return None
+
+
 @app.get("/api/dataset/file")
-def dataset_file(path: str):
-    return FileResponse(safe_dataset_path(path))
+def dataset_file(path: str, thumb: bool = False):
+    resolved = safe_dataset_path(path)
+    if thumb:
+        thumb_path = dataset_thumbnail(resolved)
+        if thumb_path is not None:
+            return FileResponse(thumb_path, media_type="image/jpeg",
+                                headers={"Cache-Control": "public, max-age=86400"})
+    return FileResponse(resolved, headers={"Cache-Control": "public, max-age=3600"})
 
 
 def dataset_explorer_page(page: int, page_size: int) -> tuple[int, int]:
     return max(1, page), max(1, min(100, page_size))
+
+
+def dataset_explorer_index() -> dict[str, Any]:
+    global _explorer_cache
+    image_root = dataset_image_root()
+    labels_root = DATASET_ROOT / "labels"
+    img_mtime = image_root.stat().st_mtime_ns if image_root.is_dir() else 0
+    lbl_mtime = labels_root.stat().st_mtime_ns if labels_root.is_dir() else 0
+    root_key = str(DATASET_ROOT)
+    now = time.monotonic()
+
+    with _explorer_lock:
+        cached = _explorer_cache
+        if (
+            cached is not None
+            and cached["root"] == root_key
+            and cached["imgMtime"] == img_mtime
+            and cached["lblMtime"] == lbl_mtime
+            and (now - cached["builtAt"]) < _EXPLORER_CACHE_TTL
+        ):
+            return cached
+
+    rel_labels: dict[Path, Path] = {}
+    stem_labels: dict[str, Path] = {}
+    if labels_root.is_dir():
+        for txt in labels_root.rglob("*.txt"):
+            if txt.is_file():
+                rel = txt.relative_to(labels_root).with_suffix("")
+                rel_labels[rel] = txt
+                stem_labels.setdefault(txt.stem, txt)
+
+    entries: list[tuple[str, str, str, str, int, list[tuple[float, float, float, float]], str | None]] = []
+    total_boxes = annotated_images = total_images = 0
+    for image in list_images():
+        total_images += 1
+        relative = image.relative_to(DATASET_ROOT).as_posix()
+        rel_no_ext = image.relative_to(image_root).with_suffix("")
+        label = rel_labels.get(rel_no_ext) or stem_labels.get(image.stem)
+        error = None
+        if label is None:
+            boxes = []
+        else:
+            try:
+                boxes = validated_boxes(label)
+            except (OSError, UnicodeError, ValueError) as exc:
+                boxes, error = [], str(exc)
+        count = len(boxes)
+        total_boxes += count
+        annotated_images += count > 0
+        status = "invalid" if error else "annotated" if count else "unannotated"
+        entries.append((relative, image.name, image.name.casefold(), status, count, boxes, error))
+
+    built = {
+        "root": root_key,
+        "imgMtime": img_mtime,
+        "lblMtime": lbl_mtime,
+        "builtAt": time.monotonic(),
+        "stats": {
+            "totalImages": total_images,
+            "annotatedImages": annotated_images,
+            "unannotatedImages": max(0, total_images - annotated_images),
+            "totalBoxes": total_boxes,
+        },
+        "entries": entries,
+    }
+    with _explorer_lock:
+        _explorer_cache = built
+    return built
 
 
 @app.get("/api/dataset/explorer/detection")
@@ -1369,217 +1555,32 @@ def dataset_explorer_detection(page: int = 1, pageSize: int = 50, search: str = 
         raise HTTPException(400, "Invalid annotation filter")
     if nameDirection not in {"all", "left", "right", "top"}:
         raise HTTPException(400, "Invalid filename direction filter")
-    image_root = DATASET_ROOT / "images"
-    if not image_root.is_dir():
-        image_root = DATASET_ROOT
-    labels_root = DATASET_ROOT / "labels"
-    records = []
-    total_boxes = annotated_images = total_images = 0
-    images = sorted((p for p in image_root.rglob("*") if p.is_file() and p.suffix.lower() in SUPPORTED), key=lambda p: p.relative_to(image_root).as_posix().casefold())
+    index = dataset_explorer_index()
     query = search.casefold().strip()
-    for image in images:
-        total_images += 1
-        relative = image.relative_to(DATASET_ROOT).as_posix()
-        label = label_for(image, image_root, labels_root)
-        error = None
-        try:
-            boxes = validated_boxes(label)
-        except (OSError, UnicodeError, ValueError) as exc:
-            boxes, error = [], str(exc)
-        count = len(boxes)
-        total_boxes += count
-        annotated_images += count > 0
-        status = "invalid" if error else "annotated" if count else "unannotated"
-        if query and query not in image.name.casefold():
-            continue
-        if nameDirection != "all" and nameDirection not in image.name.casefold():
-            continue
-        if annotation != "all" and status != annotation:
-            continue
-        records.append({"path": relative, "filename": image.name, "annotationStatus": status, "boxCount": count, "boxes": boxes, "annotationError": error})
-    total = len(records)
+    entries = index["entries"]
+    if query or nameDirection != "all" or annotation != "all":
+        matched = [
+            entry for entry in entries
+            if (not query or query in entry[2])
+            and (nameDirection == "all" or nameDirection in entry[2])
+            and (annotation == "all" or entry[3] == annotation)
+        ]
+    else:
+        matched = entries
+    total = len(matched)
     start = (page - 1) * page_size
-    return {"page": page, "pageSize": page_size, "total": total, "stats": {"totalImages": total_images, "annotatedImages": annotated_images, "unannotatedImages": max(0, total_images - annotated_images), "totalBoxes": total_boxes}, "items": records[start:start + page_size]}
-
-
-def server_container_count_labels(required: bool = False) -> dict[str, Any]:
-    """Read image-level count labels from Container-labeler's verified dataset."""
-    if not LABELER_DB.is_file():
-        if required:
-            raise HTTPException(400, "Container-labeler database is unavailable; mount the verified count labels to train the server classifier.")
-        return {"labels": {}, "conflicts": set(), "available": False}
-    try:
-        connection = sqlite3.connect(f"file:{LABELER_DB}?mode=ro", uri=True)
-        connection.row_factory = sqlite3.Row
-        rows = connection.execute("""SELECT a.source_path,c.container_count
-            FROM text_sessions t
-            JOIN text_annotations a ON a.session_id=t.id
-            JOIN container_counts c ON c.session_id=a.session_id AND c.path=a.path
-            WHERE t.root_name='container_images_verified' AND a.active=1
-              AND a.source_path IS NOT NULL AND c.container_count IN (1,2)""").fetchall()
-        direct_rows = []
-        if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_container_counts'").fetchone():
-            direct_rows = connection.execute("SELECT source_path,container_count FROM source_container_counts").fetchall()
-        connection.close()
-    except sqlite3.Error as error:
-        if required:
-            raise HTTPException(400, f"Could not read verified container-count labels: {error}") from error
-        return {"labels": {}, "conflicts": set(), "available": False}
-    values: dict[str, set[int]] = {}
-    for row in rows:
-        source_path = Path(str(row["source_path"]).replace("\\", "/"))
-        if source_path.is_absolute() or ".." in source_path.parts:
-            continue
-        relative = source_path.as_posix()
-        values.setdefault(relative, set()).add(int(row["container_count"]))
-    conflicts = {path for path, labels in values.items() if len(labels) > 1}
-    labels = {path: next(iter(found)) for path, found in values.items() if len(found) == 1}
-    for row in direct_rows:
-        source_path = Path(str(row["source_path"]).replace("\\", "/"))
-        if source_path.is_absolute() or ".." in source_path.parts or int(row["container_count"]) not in {1, 2}:
-            continue
-        relative = source_path.as_posix()
-        labels[relative] = int(row["container_count"])
-        conflicts.discard(relative)
-    return {"labels": labels, "conflicts": conflicts, "available": True}
-
-
-def prepare_server_classifier_dataset() -> dict[str, Any]:
-    image_root, labels_root = DATASET_ROOT / "images", DATASET_ROOT / "labels"
-    if not image_root.is_dir() or not labels_root.is_dir():
-        raise HTTPException(400, "The server dataset does not contain images/ and labels/ folders.")
-    catalog = sync_dataset_catalog()
-    images = sorted((path for path in image_root.rglob("*") if path.is_file() and path.suffix.lower() in SUPPORTED), key=lambda path: path.relative_to(image_root).as_posix().casefold())
-    verified = server_container_count_labels(required=True)
-    verified_labels = verified["labels"]
-    content_fingerprint = hashlib.sha256()
-    eligible: list[tuple[Path, int]] = []
-    conflicted = 0
-    for image in images:
-        relative = image.relative_to(DATASET_ROOT).as_posix()
-        count_label = verified_labels.get(relative)
-        content_fingerprint.update(relative.encode())
-        content_fingerprint.update(catalog["hashes"].get(relative, "").encode())
-        if relative in verified["conflicts"]:
-            conflicted += 1
-            content_fingerprint.update(b"conflict")
-            continue
-        if count_label not in {1, 2}:
-            content_fingerprint.update(b"unlabeled")
-            continue
-        content_fingerprint.update(str(count_label).encode())
-        eligible.append((image, count_label))
-    source_fingerprint = content_fingerprint.hexdigest()
-    dataset_id = hashlib.sha256(f"{DATASET_ROOT}\0server-verified-count-v3\0{source_fingerprint}".encode()).hexdigest()[:32]
-    target = classifier_root() / "datasets" / dataset_id
-    metadata_path = target / "import.json"
-    if metadata_path.is_file():
-        try:
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-            if metadata.get("sourceType") == "server" and all((target / name).is_dir() for name in ("1_container", "2_containers")):
-                return metadata
-        except (OSError, ValueError, TypeError):
-            pass
-    if target.exists():
-        raise ValueError(f"Classifier dataset directory already exists but is incomplete; preserving it for manual inspection: {target}")
-    groups: dict[str, str] = {}
-    counts = {"1_container": 0, "2_containers": 0}
-    unique_labels: dict[str, int] = {}
-    for image, box_count in eligible:
-        relative = image.relative_to(image_root).as_posix()
-        source_id=catalog["pathIds"].get(image.relative_to(DATASET_ROOT).as_posix())
-        if source_id in unique_labels:
-            if unique_labels[source_id] != box_count:
-                raise HTTPException(409,f"Exact duplicate images have conflicting container-count labels; reconcile before training: {image.name}")
-            continue
-        if source_id: unique_labels[source_id]=box_count
-        label_name = "1_container" if box_count == 1 else "2_containers"
-        filename = f"{hashlib.sha256(relative.encode()).hexdigest()[:16]}{image.suffix.lower()}"
-        output = target / label_name / filename
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.symlink_to(image.resolve())
-        groups[filename] = image.stem.removesuffix("_cropped").casefold()
-        counts[label_name] += 1
-    total = sum(counts.values())
-    if not total:
-        raise HTTPException(400, "The server dataset has no valid images labeled with exactly one or two containers.")
-    metadata = {"datasetId": dataset_id, "path": str(target), "imageCount": total, "classCounts": counts, "invalid": [], "source": "Container-labeler verified image counts", "sourceType": "server", "sourceFingerprint": source_fingerprint, "labelSource": "container_images_verified", "unlabeledCount": max(0, len(images) - sum(counts.values()) - conflicted), "conflictedCount": conflicted}
-    (target / "groups.json").write_text(json.dumps(groups), encoding="utf-8")
-    metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
-    return metadata
-
-
-def classifier_dataset_records() -> list[dict[str, Any]]:
-    root = classifier_root() / "datasets"
-    records = []
-    if not root.is_dir():
-        return records
-    for metadata in root.glob("*/import.json"):
-        try:
-            info = json.loads(metadata.read_text(encoding="utf-8"))
-            dataset_id = metadata.parent.name
-            if not re.fullmatch(r"[a-f0-9]{32}", dataset_id):
-                continue
-            classes = {"1_container": 0, "2_containers": 0, "unclassified": 0}
-            for folder, key in (("1_container", "1_container"), ("2_containers", "2_containers"), ("unclassified", "unclassified"), ("Unclassified", "unclassified")):
-                directory = metadata.parent / folder
-                if directory.is_dir():
-                    classes[key] += sum(1 for p in directory.rglob("*") if p.is_file() and p.suffix.lower() in SUPPORTED)
-            known = classes["1_container"] + classes["2_containers"]
-            total = known + classes["unclassified"]
-            records.append({"id": dataset_id, "name": info.get("sessionName") or info.get("source") or f"Classifier dataset · {dataset_id[:8]}", "source": info.get("source", "Imported classifier dataset"), "sourceType": info.get("sourceType"), "labelSource": info.get("labelSource"), "imageCount": total, "classCounts": classes, "createdAt": metadata.stat().st_mtime})
-        except (OSError, ValueError, TypeError, AttributeError):
-            continue
-    return sorted(records, key=lambda row: (row["createdAt"], row["id"]), reverse=True)
-
-
-@app.get("/api/dataset/explorer/classification")
-def dataset_explorer_classification(datasetId: str | None = None, page: int = 1, pageSize: int = 50, search: str = "", label: str = "all", nameDirection: str = "all"):
-    page, page_size = dataset_explorer_page(page, pageSize)
-    if label not in {"all", "1", "2", "unclassified"}:
-        raise HTTPException(400, "Invalid classification filter")
-    if nameDirection not in {"all", "left", "right", "top"}:
-        raise HTTPException(400, "Invalid filename direction filter")
-    verified = server_container_count_labels()
-    image_root = DATASET_ROOT / "images"
-    if not image_root.is_dir():
-        image_root = DATASET_ROOT
-    counts = {
-        "1_container": sum(1 for value in verified["labels"].values() if value == 1),
-        "2_containers": sum(1 for value in verified["labels"].values() if value == 2),
-        "unclassified": 0,
-    }
-    items: list[dict[str, Any]] = []
-    query = search.casefold().strip()
-    for relative, count in verified["labels"].items():
-        if count not in {1, 2}:
-            continue
-        image = (DATASET_ROOT / relative).resolve()
-        if not image.is_relative_to(DATASET_ROOT) or not image.is_file() or image.suffix.lower() not in SUPPORTED:
-            continue
-        class_label = str(count)
-        if label not in {"all", class_label} or (query and query not in image.name.casefold()):
-            continue
-        if nameDirection != "all" and nameDirection not in image.name.casefold():
-            continue
-        items.append({"path": relative, "filename": image.name, "label": class_label, "labelText": f"{count} container" if count == 1 else "2 containers"})
-    items.sort(key=lambda row: row["filename"].casefold())
-    total_images = counts["1_container"] + counts["2_containers"]
-    selected = {"id": "server-verified", "name": "Verified server image counts", "source": "container_images_verified", "imageCount": total_images, "classCounts": counts}
-    return {"datasets": [selected], "dataset": selected, "page": page, "pageSize": page_size, "total": len(items), "stats": {"totalImages": total_images, "oneContainer": counts["1_container"], "twoContainers": counts["2_containers"], "unclassified": 0, "onePercent": round(counts["1_container"] * 100 / total_images, 1) if total_images else 0, "twoPercent": round(counts["2_containers"] * 100 / total_images, 1) if total_images else 0}, "items": items[(page - 1) * page_size:page * page_size]}
-
-
-@app.get("/api/dataset/explorer/classification/file")
-def dataset_explorer_classification_file(datasetId: str, path: str):
-    if datasetId == "server-verified":
-        return FileResponse(safe_dataset_path(path))
-    if not re.fullmatch(r"[a-f0-9]{32}", datasetId):
-        raise HTTPException(404, "Classifier dataset not found")
-    root = (classifier_root() / "datasets" / datasetId).resolve()
-    candidate = (root / path).resolve()
-    if not candidate.is_file() or not (candidate.is_relative_to(root) or candidate.is_relative_to(DATASET_ROOT)) or candidate.suffix.lower() not in SUPPORTED:
-        raise HTTPException(404, "Classifier image not found")
-    return FileResponse(candidate)
+    items = [
+        {
+            "path": entry[0],
+            "filename": entry[1],
+            "annotationStatus": entry[3],
+            "boxCount": entry[4],
+            "boxes": entry[5],
+            "annotationError": entry[6],
+        }
+        for entry in matched[start:start + page_size]
+    ]
+    return {"page": page, "pageSize": page_size, "total": total, "stats": index["stats"], "items": items}
 
 
 @app.get("/api/models")
@@ -1591,13 +1592,13 @@ def models():
             migrate_legacy_training_records(catalog_db)
             references={row["run_id"]:row["dataset_version_id"] for row in catalog_db.execute("SELECT run_id,dataset_version_id FROM training_runs")}
         finally: catalog_db.close()
-    detector_runs=training_runs(); classifier_rows=classifier_runs()
-    for row in detector_runs+classifier_rows:
+    detector_runs=training_runs()
+    for row in detector_runs:
         version=references.get(row.get("id"))
         if version:
             row["datasetVersionId"]=version
             row["legacyDatasetVersion"]=str(version).startswith("legacy-")
-    return {"models": checkpoint_models(), "checkpoints": list_checkpoints(), "trainingRuns": detector_runs, "classifiers": classifier_models(), "classifierRuns": classifier_rows}
+    return {"models": checkpoint_models(), "checkpoints": list_checkpoints(), "trainingRuns": detector_runs}
 
 
 @app.get("/api/datasets/versions")
@@ -1614,907 +1615,6 @@ def list_dataset_versions(modelKey: str | None = None):
             item=dict(row); item["annotationVersions"]=json.loads(item.pop("annotation_versions_json")); item["manifest"]=json.loads(item.pop("manifest_json")); versions.append(item)
         return {"versions":versions}
     finally: db.close()
-
-
-def classifier_root() -> Path:
-    return RUNS_DIR / "classifiers"
-
-
-def classifier_runs() -> list[dict[str, Any]]:
-    result = []
-    for meta in (classifier_root() / "jobs").glob("*/job.json"):
-        try:
-            job = json.loads(meta.read_text(encoding="utf-8"))
-            for key in ("best.pt", "last.pt"):
-                job[key.replace(".pt", "Path")] = str(meta.parent / key) if (meta.parent / key).is_file() else None
-            job["resumePath"] = str(meta.parent / "resume_state.pt") if (meta.parent / "resume_state.pt").is_file() else None
-            result.append(job)
-        except (OSError, ValueError):
-            continue
-    return sorted(result, key=lambda row: row.get("createdAt", ""), reverse=True)
-
-
-def classifier_models() -> list[dict[str, Any]]:
-    return [{"id": row["id"], "name": f"{row.get('architecture','mobilenet_v3_small')} · {row['id'][:8]}", "createdAt": row.get("updatedAt"), "accuracy": row.get("bestAccuracy")} for row in classifier_runs() if row.get("status") == "completed" and row.get("bestPath") and Path(row["bestPath"]).is_file()]
-
-
-def save_classifier_job(job: dict[str, Any]) -> None:
-    directory = classifier_root() / "jobs" / job["id"]
-    directory.mkdir(parents=True, exist_ok=True)
-    target = directory / "job.json"
-    with _lock:
-        if target.is_file():
-            try:
-                if json.loads(target.read_text(encoding="utf-8")).get("stopRequested"):
-                    job["stopRequested"] = True
-            except (OSError, ValueError):
-                pass
-        job_queue.atomic_json(target, job)
-
-
-def classifier_stop_requested(run_id: str) -> bool:
-    path = classifier_root() / "jobs" / run_id / "job.json"
-    if job_queue.cancel_requested(path.parent):
-        return True
-    try:
-        return bool(json.loads(path.read_text(encoding="utf-8")).get("stopRequested"))
-    except (OSError, ValueError, TypeError):
-        return False
-
-
-CLASSIFIER_CLASSES = ("1_container", "2_containers")
-CLASSIFIER_TARGETS = {"70:30": (0.7, 0.3), "60:40": (0.6, 0.4), "50:50": (0.5, 0.5)}
-CLASSIFIER_YOLO_EXPERIMENT = "container-count-yolo-crops-0cb261aa-v1"
-CLASSIFIER_YOLO_SYNC_PREFIX = "container-count-yolo-crops-sync-"
-
-
-def yolo_classifier_dataset_root(dataset_id: str | None = None) -> Path:
-    if not dataset_id or dataset_id == CLASSIFIER_YOLO_EXPERIMENT:
-        return ROOT.parent / "experiments" / CLASSIFIER_YOLO_EXPERIMENT
-    if not re.fullmatch(rf"{re.escape(CLASSIFIER_YOLO_SYNC_PREFIX)}[a-f0-9]{{16}}", dataset_id):
-        raise HTTPException(400, "Invalid synchronized YOLO crop dataset ID.")
-    return classifier_root() / "yolo_crop_datasets" / dataset_id
-
-
-def _source_dataset_relative_path(value: str) -> str | None:
-    normalized = str(value or "").replace("\\", "/")
-    path = Path(normalized)
-    parts = path.parts
-    if path.is_absolute():
-        if len(parts) < 3 or parts[1] != "dataset":
-            return None
-        parts = parts[2:]
-    elif parts and parts[0] == "dataset":
-        parts = parts[1:]
-    relative = Path(*parts)
-    if not parts or relative.is_absolute() or ".." in relative.parts:
-        return None
-    return relative.as_posix()
-
-
-def synchronize_yolo_crop_labels() -> dict[str, Any]:
-    """Create an immutable crop dataset version using current verified image labels."""
-    source_info = production_matched_classifier_dataset(validate_image_contents=False)
-    source_root = Path(source_info["datasetRoot"])
-    verified = server_container_count_labels(required=True)
-    manifest_path = Path(source_info["manifestPath"])
-    manifest_bytes = manifest_path.read_bytes()
-    label_by_source: dict[str, int] = {}
-    for source_path, count in verified["labels"].items():
-        relative = _source_dataset_relative_path(source_path)
-        if relative and count in {1, 2}:
-            label_by_source[relative] = count
-
-    rows: list[dict[str, Any]] = []
-    seen_sources: set[str] = set()
-    label_hash = hashlib.sha256()
-    excluded_unlabeled = excluded_conflicts = 0
-    split_counts = {split: {name: 0 for name in CLASSIFIER_CLASSES} for split in ("train", "val", "test")}
-    for line_number, line in enumerate(manifest_bytes.decode("utf-8").splitlines(), 1):
-        if not line.strip():
-            continue
-        row = json.loads(line)
-        relative_source = _source_dataset_relative_path(row.get("source_path", ""))
-        if not relative_source:
-            raise HTTPException(400, f"YOLO crop manifest row {line_number} has an unsupported source path.")
-        if relative_source in seen_sources:
-            raise HTTPException(409, f"YOLO crop manifest contains multiple crops for source image {relative_source}; refusing ambiguous relabeling.")
-        seen_sources.add(relative_source)
-        source_image = (DATASET_ROOT / relative_source).resolve()
-        if not source_image.is_relative_to(DATASET_ROOT) or not source_image.is_file():
-            raise HTTPException(409, f"YOLO crop source image is missing from the verified dataset: {relative_source}.")
-        if relative_source in verified["conflicts"]:
-            excluded_conflicts += 1
-            label_hash.update(f"{relative_source}\0conflict\n".encode())
-            continue
-        count = label_by_source.get(relative_source)
-        if count not in {1, 2}:
-            excluded_unlabeled += 1
-            label_hash.update(f"{relative_source}\0unlabeled\n".encode())
-            continue
-        split = "val" if row.get("split") == "validation" else row.get("split")
-        if split not in split_counts:
-            raise HTTPException(400, f"YOLO crop manifest row {line_number} has an invalid split.")
-        label = f"{count}_container" if count == 1 else "2_containers"
-        old_crop = Path(str(row.get("crop_path", "")))
-        if old_crop.is_absolute() or ".." in old_crop.parts:
-            raise HTTPException(400, f"YOLO crop manifest row {line_number} has an unsafe crop path.")
-        crop_source = (source_root / old_crop).resolve()
-        if not crop_source.is_relative_to(source_root.resolve()) or not crop_source.is_file():
-            raise HTTPException(409, f"YOLO crop image is missing: {old_crop.as_posix()}.")
-        row["original_label"] = row.get("label")
-        row["_source_crop_path"] = old_crop.as_posix()
-        row["label"] = label
-        row["label_source"] = "container_images_verified"
-        row["source_label"] = count
-        row["crop_path"] = f"{split}/{label}/{Path(row['sample_id']).name}"
-        rows.append(row)
-        split_counts[split][label] += 1
-        label_hash.update(f"{relative_source}\0{count}\n".encode())
-
-    if not rows:
-        raise HTTPException(409, "No YOLO crops match current verified Container-labeler labels.")
-    for split in split_counts:
-        if any(split_counts[split][name] == 0 for name in CLASSIFIER_CLASSES):
-            raise HTTPException(409, f"Current verified labels leave a class empty in the {split} split; refusing to publish an unusable dataset.")
-
-    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
-    source_fingerprint = label_hash.hexdigest()
-    version_hash = hashlib.sha256(f"{manifest_sha}\0{source_fingerprint}".encode()).hexdigest()[:16]
-    dataset_id = f"{CLASSIFIER_YOLO_SYNC_PREFIX}{version_hash}"
-    destination = yolo_classifier_dataset_root(dataset_id)
-    if (destination / "metadata.json").is_file():
-        try:
-            return production_matched_classifier_dataset(validate_image_contents=False, dataset_id=dataset_id)
-        except HTTPException:
-            raise
-
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=f".{dataset_id}-", dir=destination.parent))
-    try:
-        for split in split_counts:
-            for label in CLASSIFIER_CLASSES:
-                (staging / split / label).mkdir(parents=True, exist_ok=True)
-        output_rows = []
-        for row in rows:
-            label = row["label"]
-            relative_source = _source_dataset_relative_path(row["source_path"])
-            source_crop = source_root / row.pop("_source_crop_path")
-            if not source_crop.is_file():
-                raise HTTPException(409, f"Original crop is missing for {relative_source}.")
-            target = staging / row["crop_path"]
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.symlink_to(source_crop.resolve())
-            output_rows.append(row)
-        (staging / "manifest.jsonl").write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in output_rows), encoding="utf-8")
-        output_counts = {"train": split_counts["train"], "validation": split_counts["val"], "test": split_counts["test"]}
-        metadata = {
-            "experiment": CLASSIFIER_YOLO_EXPERIMENT, "dataset_id": dataset_id, "status": "complete",
-            "created_at": utc_now(), "label_source": "container_images_verified",
-            "source_experiment": CLASSIFIER_YOLO_EXPERIMENT, "source_manifest_sha256": manifest_sha,
-            "source_label_fingerprint": source_fingerprint, "source_counts": {
-                "1_container": sum(split_counts[s]["1_container"] for s in split_counts),
-                "2_containers": sum(split_counts[s]["2_containers"] for s in split_counts)},
-            "dataset_size": len(output_rows), "output_counts": output_counts,
-            "excluded_unlabeled_sources": excluded_unlabeled,
-            "excluded_conflicted_sources": excluded_conflicts,
-            "split_assignments_preserved": True, "crop_files_linked_to": str(source_root),
-        }
-        (staging / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
-        try:
-            os.rename(staging, destination)
-        except FileExistsError:
-            shutil.rmtree(staging)
-        return production_matched_classifier_dataset(validate_image_contents=False, dataset_id=dataset_id)
-    except Exception:
-        if staging.exists():
-            shutil.rmtree(staging)
-        raise
-
-
-def atomic_torch_save(payload: Any, destination: Path) -> None:
-    from .classifier_checkpoints import save_model_checkpoint
-    save_model_checkpoint(payload, destination)
-
-
-def production_matched_classifier_dataset(validate_image_contents: bool = True, dataset_id: str | None = None) -> dict[str, Any]:
-    """Validate and describe the immutable, pre-generated YOLO crop dataset."""
-    root = yolo_classifier_dataset_root(dataset_id)
-    metadata_path = root / "metadata.json"
-    manifest_path = root / "manifest.jsonl"
-    if not metadata_path.is_file() or not manifest_path.is_file():
-        raise HTTPException(400, f"Production-matched YOLO dataset metadata or manifest is missing under {root}.")
-    try:
-        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        raise HTTPException(400, f"Could not read YOLO dataset metadata: {error}") from error
-    if metadata.get("experiment") != CLASSIFIER_YOLO_EXPERIMENT or metadata.get("status") != "complete":
-        raise HTTPException(400, "The production-matched YOLO dataset metadata does not identify a completed expected experiment.")
-    try:
-        import json as json_module
-        from PIL import Image
-        linked_crop_root = None
-        if metadata.get("crop_files_linked_to"):
-            linked_crop_root = Path(metadata["crop_files_linked_to"]).resolve()
-            expected_crop_root = (ROOT.parent / "experiments" / CLASSIFIER_YOLO_EXPERIMENT).resolve()
-            if linked_crop_root != expected_crop_root:
-                raise ValueError("synchronized dataset links do not target the immutable source crop dataset")
-        observed: dict[str, dict[str, int]] = {split: {name: 0 for name in CLASSIFIER_CLASSES} for split in ("train", "val", "test")}
-        manifest_rows: dict[str, dict[str, int]] = {split: {name: 0 for name in CLASSIFIER_CLASSES} for split in ("train", "val", "test")}
-        manifest_paths: dict[str, dict[str, set[str]]] = {split: {name: set() for name in CLASSIFIER_CLASSES} for split in ("train", "val", "test")}
-        sample_ids: set[str] = set()
-        source_group_splits: dict[str, str] = {}
-        with manifest_path.open(encoding="utf-8") as manifest_file:
-            for line_number, line in enumerate(manifest_file, start=1):
-                if not line.strip():
-                    continue
-                row = json_module.loads(line)
-                raw_split, label = row.get("split"), row.get("label")
-                split = "val" if raw_split == "validation" else raw_split
-                if split not in manifest_rows or label not in CLASSIFIER_CLASSES:
-                    raise ValueError(f"manifest line {line_number} has an invalid split or class")
-                sample_id = row.get("sample_id")
-                crop_path = str(row.get("crop_path", "")).replace("\\", "/")
-                if not sample_id or sample_id in sample_ids:
-                    raise ValueError(f"manifest line {line_number} has a missing or duplicate sample_id")
-                sample_ids.add(sample_id)
-                relative_crop = Path(crop_path)
-                if relative_crop.is_absolute() or ".." in relative_crop.parts or relative_crop.parts[:2] != (split, label):
-                    raise ValueError(f"manifest line {line_number} has an unsafe or mismatched crop_path")
-                manifest_paths[split][label].add(relative_crop.as_posix())
-                if row.get("status") != "cropped":
-                    raise ValueError(f"manifest line {line_number} is not a successfully generated crop")
-                source_group = row.get("source_group")
-                if source_group:
-                    previous_split = source_group_splits.setdefault(str(source_group), split)
-                    if previous_split != split:
-                        raise ValueError(f"source group {source_group!r} crosses {previous_split}/{split} splits")
-                manifest_rows[split][label] += 1
-        for split in ("train", "val", "test"):
-            split_root = root / split
-            if not split_root.is_dir():
-                raise ValueError(f"missing {split} directory: {split_root}")
-            folder_classes = sorted(path.name for path in split_root.iterdir() if path.is_dir())
-            if folder_classes != sorted(CLASSIFIER_CLASSES):
-                raise ValueError(f"{split} must contain exactly the class folders {', '.join(CLASSIFIER_CLASSES)}")
-            for label in CLASSIFIER_CLASSES:
-                folder = split_root / label
-                files = sorted(path for path in folder.rglob("*") if path.is_file() and path.suffix.lower() in SUPPORTED)
-                if not files:
-                    raise ValueError(f"{split}/{label} contains no supported images")
-                actual_paths = {path.relative_to(root).as_posix() for path in files}
-                if actual_paths != manifest_paths[split][label]:
-                    raise ValueError(f"{split}/{label} image paths do not exactly match manifest")
-                for image_path in files:
-                    resolved_image = image_path.resolve()
-                    if not resolved_image.is_relative_to(root.resolve()) and not (linked_crop_root and resolved_image.is_relative_to(linked_crop_root)):
-                        raise ValueError(f"image path escapes the dataset root: {image_path}")
-                    if validate_image_contents:
-                        with Image.open(image_path) as image:
-                            image.verify()
-                observed[split][label] = len(files)
-        if observed != manifest_rows:
-            raise ValueError(f"image counts do not match manifest (folders={observed}, manifest={manifest_rows})")
-        expected = metadata.get("output_counts", {})
-        if expected.get("val") is None and expected.get("validation") is None:
-            raise ValueError("dataset metadata is missing validation output counts")
-        for split, metadata_split in (("train", "train"), ("val", "val" if expected.get("val") is not None else "validation"), ("test", "test")):
-            if observed[split] != expected.get(metadata_split):
-                raise ValueError(f"{split} folder counts do not match dataset metadata")
-        class_totals = {name: sum(observed[split][name] for split in ("train", "val", "test")) for name in CLASSIFIER_CLASSES}
-        return {"datasetRoot": str(root), "experimentId": metadata.get("dataset_id", CLASSIFIER_YOLO_EXPERIMENT),
-                "manifestPath": str(manifest_path), "metadataPath": str(metadata_path),
-                "splitCounts": observed, "classToIndex": {name: index for index, name in enumerate(CLASSIFIER_CLASSES)},
-                "classCounts": class_totals, "imageCount": sum(class_totals.values()), "metadata": metadata}
-    except HTTPException:
-        raise
-    except Exception as error:
-        raise HTTPException(400, f"Invalid production-matched YOLO dataset: {error}") from error
-
-
-def load_yolo_classifier_splits(root: Path, image_folder: Any, train_transform: Any, eval_transform: Any) -> dict[str, Any]:
-    """Load the manifest-preserved split directories without re-splitting."""
-    split_roots = {"train": root / "train", "validation": root / "val", "test": root / "test"}
-    datasets_by_split = {
-        "train": image_folder(split_roots["train"], transform=train_transform),
-        "validation": image_folder(split_roots["validation"], transform=eval_transform),
-        "test": image_folder(split_roots["test"], transform=eval_transform),
-    }
-    expected = list(CLASSIFIER_CLASSES)
-    for split, dataset in datasets_by_split.items():
-        if dataset.classes != expected:
-            raise ValueError(f"{split} class mapping differs from {expected}")
-    return {"datasets": datasets_by_split, "paths": split_roots, "classToIndex": {name: index for index, name in enumerate(expected)}}
-
-
-def classifier_distribution(labels: list[int], indices: list[int] | None = None) -> dict[str, Any]:
-    selected = labels if indices is None else [labels[index] for index in indices]
-    counts = [selected.count(class_index) for class_index in range(2)]
-    total = len(selected)
-    percentages = [round(count * 100 / total, 2) if total else 0.0 for count in counts]
-    low, high = sorted(counts)
-    return {
-        "counts": dict(zip(CLASSIFIER_CLASSES, counts)),
-        "percentages": dict(zip(CLASSIFIER_CLASSES, percentages)),
-        "total": total,
-        "imbalanceRatio": round(high / low, 3) if low else (None if high else 1.0),
-    }
-
-
-def classifier_sampling_weights(labels: list[int], indices: list[int], target: tuple[float, float]) -> list[float]:
-    counts = [sum(labels[index] == class_index for index in indices) for class_index in range(2)]
-    if not indices or min(counts) == 0:
-        raise ValueError("Both classes must be present in the training split for balanced sampling.")
-    weights_by_class = [target[class_index] / counts[class_index] for class_index in range(2)]
-    return [weights_by_class[labels[index]] for index in indices]
-
-
-def classifier_metrics(actual: list[int], predicted: list[int]) -> dict[str, Any]:
-    matrix = [[sum(a == row and p == col for a, p in zip(actual, predicted)) for col in range(2)] for row in range(2)]
-    per_class = {}
-    for class_index, name in enumerate(CLASSIFIER_CLASSES):
-        tp = matrix[class_index][class_index]
-        fp = sum(matrix[row][class_index] for row in range(2) if row != class_index)
-        fn = sum(matrix[class_index][col] for col in range(2) if col != class_index)
-        precision = tp / (tp + fp) if tp + fp else 0.0
-        recall = tp / (tp + fn) if tp + fn else 0.0
-        f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
-        per_class[name] = {"precision": precision, "recall": recall, "f1": f1, "support": sum(matrix[class_index])}
-    minority = per_class["2_containers"]
-    return {
-        "accuracy": sum(a == p for a, p in zip(actual, predicted)) / len(actual) if actual else 0.0,
-        "perClass": per_class,
-        "precision": minority["precision"], "recall": minority["recall"], "f1": minority["f1"],
-        "confusionMatrix": matrix,
-    }
-
-
-def classifier_checkpoint_state(payload: Any, architecture: str, classes: list[str]) -> dict[str, Any]:
-    if not isinstance(payload, dict) or payload.get("architecture") != architecture:
-        raise ValueError("The selected classifier checkpoint does not match this architecture.")
-    if payload.get("classes") != classes or not isinstance(payload.get("state_dict"), dict):
-        raise ValueError("The selected classifier checkpoint has incompatible classes or weights.")
-    return payload["state_dict"]
-
-
-def classifier_worker(run_id: str) -> None:
-    global _active_classifier
-    from .classifier_checkpoints import build_resume_state, load_resume_state, restore_rng_states
-    root = classifier_root() / "jobs" / run_id
-    job = json.loads((root / "job.json").read_text(encoding="utf-8"))
-    try:
-        import torch
-        from torch import nn
-        from torch.utils.data import DataLoader, Subset, WeightedRandomSampler
-        from torchvision import datasets, models, transforms
-        job.update(status="running", message="Preparing image classification data.", startedAt=utc_now()); save_classifier_job(job)
-        if job.get("datasetSource") == "yolo_crops":
-            yolo_info = production_matched_classifier_dataset(validate_image_contents=True, dataset_id=job.get("datasetId"))
-            data_root = Path(yolo_info["datasetRoot"])
-            if Path(job["datasetPath"]).resolve() != data_root.resolve():
-                raise ValueError("Saved YOLO dataset path does not match the validated production-matched dataset root.")
-            if job["imageSize"] != 224:
-                raise ValueError("The production-matched YOLO experiment requires 224x224 classifier input.")
-            train_transform = transforms.Compose([transforms.Resize((224, 224)), transforms.ToTensor(), transforms.Normalize([.485,.456,.406],[.229,.224,.225])])
-            eval_transform = transforms.Compose([transforms.Resize((224, 224)), transforms.ToTensor(), transforms.Normalize([.485,.456,.406],[.229,.224,.225])])
-            loaded = load_yolo_classifier_splits(data_root, datasets.ImageFolder, train_transform, eval_transform)
-            split_roots = loaded["paths"]
-            train_dataset, val_dataset, test_dataset = (loaded["datasets"][name] for name in ("train", "validation", "test"))
-            dataset = train_dataset
-            train_set, val_set, test_set = train_dataset, val_dataset, test_dataset
-            labels = list(train_dataset.targets)
-            counts = yolo_info["classCounts"]
-            n_train, n_val, n_test = len(train_dataset), len(val_dataset), len(test_dataset)
-            if min(n_train, n_val, n_test) < 1:
-                raise ValueError("Production-matched YOLO dataset must have non-empty train, validation, and test splits.")
-            split_distributions = {
-                "train": classifier_distribution(list(train_dataset.targets)),
-                "validation": classifier_distribution(list(val_dataset.targets)),
-                "test": classifier_distribution(list(test_dataset.targets)),
-            }
-            job.update(datasetPath=str(data_root), datasetPaths={"train": str(split_roots["train"]), "validation": str(split_roots["validation"]), "test": str(split_roots["test"])}, datasetExperimentId=yolo_info["experimentId"], manifestPath=yolo_info["manifestPath"], metadataPath=yolo_info["metadataPath"], datasetSize=yolo_info["imageCount"], classCounts=counts, splitCounts={"train": n_train, "validation": n_val, "test": n_test}, splitDistributions=split_distributions, classToIndex=yolo_info["classToIndex"], inputSize=224, transformConfig={"color": "PIL ImageFolder RGB", "resize": [224, 224], "toTensor": True, "normalization": {"mean": [.485, .456, .406], "std": [.229, .224, .225]}, "augmentation": "none"}, optimizer={"name": "AdamW", "learningRate": job["learningRate"]}, lossConfig={"name": "CrossEntropyLoss", "balancingStrategy": job.get("balancingStrategy", "none"), "targetDistribution": job.get("targetDistribution", "70:30")}, trainingSchedule={"epochs": job["epochs"], "batchSize": job["batchSize"], "device": job["device"]}, splitStrategy="fixed production-matched manifest splits", message="Preparing classifier training.")
-            save_classifier_job(job)
-        else:
-            if job.get("datasetSource") == "server":
-                server_info = prepare_server_classifier_dataset()
-                data_root = Path(server_info["path"])
-                job.update(datasetId=server_info["datasetId"], datasetPath=str(data_root),
-                           datasetSize=server_info["imageCount"], classCounts=server_info["classCounts"])
-                save_classifier_job(job)
-            else:
-                data_root = Path(job["datasetPath"])
-            transform = transforms.Compose([transforms.Resize((job["imageSize"], job["imageSize"])), transforms.ToTensor(), transforms.Normalize([.485,.456,.406],[.229,.224,.225])])
-            dataset = datasets.ImageFolder(data_root, transform=transform)
-            if dataset.classes != ["1_container", "2_containers"] or len(dataset) < 10:
-                raise ValueError("Dataset must contain at least 10 readable images across 1_container/ and 2_containers/.")
-            counts = {name: sum(1 for _, label in dataset.samples if dataset.classes[label] == name) for name in dataset.classes}
-            group_file=data_root/"groups.json"
-            groups=json.loads(group_file.read_text()) if group_file.is_file() else {}
-            crop_meta_path=data_root/"cropMetadata.json"
-            crop_metadata=json.loads(crop_meta_path.read_text()) if crop_meta_path.is_file() else {}
-            grouped: dict[str,list[int]]={}
-            item_groups=[]; item_source_ids=[]; item_types=[]; item_crop_metadata=[]
-            catalog_sync = sync_dataset_catalog()
-            source_db=dataset_catalog.connect(dataset_catalog_path())
-            source_lookup={row["source_path"]:dict(row) for row in source_db.execute("SELECT source_path,image_id,group_key FROM image_sources")}
-            source_db.close()
-            for index,(path,_) in enumerate(dataset.samples):
-                crop_info=crop_metadata.get(Path(path).name,{})
-                source_group = str(crop_info.get("parentSourcePath") or groups.get(Path(path).name,Path(path).name))
-                normalized = Path(source_group).stem.removesuffix("_cropped").casefold()
-                lookup_key=source_group.replace("\\","/")
-                if Path(lookup_key).is_absolute():
-                    try: lookup_key=Path(lookup_key).resolve().relative_to(DATASET_ROOT).as_posix()
-                    except ValueError: pass
-                source_record=source_lookup.get(lookup_key)
-                if not source_record and job.get("datasetSource")=="server":
-                    try: source_record=source_lookup.get(Path(path).resolve().relative_to(DATASET_ROOT).as_posix())
-                    except ValueError: source_record=None
-                group_key = source_record["group_key"] if source_record else (normalized if job.get("datasetSource") == "server" else f"legacy:{job.get('datasetId')}:{normalized}")
-                item_groups.append(group_key)
-                item_source_ids.append(source_record["image_id"] if source_record else None)
-                item_types.append("original-image-input" if source_record and Path(path).resolve()==(DATASET_ROOT/source_record["source_path"]).resolve() else "derived-crop-input")
-                item_crop_metadata.append(crop_info)
-                grouped.setdefault(group_key,[]).append(index)
-            db = dataset_catalog.connect(dataset_catalog_path())
-            try:
-                dataset_catalog.assign_group_splits(db, grouped.keys(), utc_now())
-                assignments={row["group_key"]:row["split"] for row in db.execute("SELECT group_key,split FROM split_assignments")}
-                item_splits=[assignments[key] for key in item_groups]
-                train_indices=[i for i,split in enumerate(item_splits) if split=="train"]
-                val_indices=[i for i,split in enumerate(item_splits) if split=="validation"]
-                test_indices=[i for i,split in enumerate(item_splits) if split=="test"]
-                manifest_path=data_root/"splitAssignments.json"
-                manifest_path.write_text(json.dumps({Path(path).name:split for (path,_),split in zip(dataset.samples,item_splits)},indent=2),encoding="utf-8")
-            finally:
-                db.close()
-            n_train,n_val,n_test=len(train_indices),len(val_indices),len(test_indices)
-            if min(n_train,n_val,n_test) < 1: raise ValueError("Need enough images for train/validation/test splits.")
-            labels = list(dataset.targets)
-            split_distributions = {
-                "train": classifier_distribution(labels, train_indices),
-                "validation": classifier_distribution(labels, val_indices),
-                "test": classifier_distribution(labels, test_indices),
-            }
-            if job.get("balancingStrategy") != "none" and min(split_distributions["train"]["counts"].values()) == 0:
-                raise ValueError("Class balancing requires both classes in the training split.")
-            train_set,val_set,test_set=Subset(dataset,train_indices),Subset(dataset,val_indices),Subset(dataset,test_indices)
-            db = dataset_catalog.connect(dataset_catalog_path())
-            members=[]; member_by_id={}; annotations={}; reconciliation=[]; derived_rows=[]
-            for item_index,((sample_path,label_index),split) in enumerate(zip(dataset.samples,item_splits)):
-                source_image_id=item_source_ids[item_index]
-                if source_image_id:
-                    label_name=dataset.classes[label_index]
-                    payload=json.dumps({"count":1 if label_name=="1_container" else 2},sort_keys=True)
-                    previous=db.execute("SELECT version,payload_json FROM annotations WHERE image_id=? AND task='classification' AND model_key='container_count_classifier' ORDER BY version DESC LIMIT 1",(source_image_id,)).fetchone()
-                    if not previous or previous["payload_json"]!=payload:
-                        annotation_version=(previous["version"] if previous else 0)+1
-                        db.execute("INSERT INTO annotations(image_id,task,model_key,version,payload_json,created_at) VALUES (?,?,?,?,?,?)",(source_image_id,"classification","container_count_classifier",annotation_version,payload,utc_now()))
-                    else: annotation_version=previous["version"]
-                    if source_image_id in member_by_id and member_by_id[source_image_id]["split"]!=split:
-                        raise ValueError("Samples linked to the same source image were assigned to different splits.")
-                    member_by_id[source_image_id]={"image_id":source_image_id,"split":split,"annotation_version":annotation_version}
-                    annotations["container_count_classifier"]=max(annotations.get("container_count_classifier",0),annotation_version)
-                    sample_id=hashlib.sha256(f"{run_id}:{Path(sample_path).name}:{label_index}:container_count:v1".encode()).hexdigest()
-                    preprocessing=f"mobilenet-imagefolder-v1-size-{job['imageSize']}-imagenet-normalize"
-                    derived_rows.append((sample_id,source_image_id,"container_count_classifier",item_types[item_index],payload,json.dumps(item_crop_metadata[item_index].get("cropCoordinates")) if item_crop_metadata[item_index].get("cropCoordinates") is not None else None,preprocessing,utc_now()))
-                else:
-                    reconciliation.append({"sample":Path(sample_path).name,"path":str(sample_path),"label":1 if dataset.classes[label_index]=="1_container" else 2,"split":split,"reason":"Legacy imported sample has no confidently identified original image."})
-            members=list(member_by_id.values())
-            version_id=dataset_catalog.next_dataset_version(db,str(job.get("datasetId")),"container_count_classifier",utc_now(),members,annotations,
-                derived_count=sum(1 for row in derived_rows if row[3]=="derived-crop-input"),split_counts_override={"train":n_train,"validation":n_val,"test":n_test},manual_reconciliation=reconciliation)
-            db.executemany("INSERT OR IGNORE INTO derived_samples(sample_id,dataset_version_id,image_id,model_key,sample_type,label_json,crop_json,preprocessing_version,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                [(sample_id,version_id,image_id,model_key,sample_type,label,crop,preprocessing,created) for sample_id,image_id,model_key,sample_type,label,crop,preprocessing,created in derived_rows])
-            db.executemany("INSERT INTO unreconciled_samples(sample_id,dataset_version_id,legacy_dataset_id,sample_path,label_json,split,reason) VALUES (?,?,?,?,?,?,?)",
-                [(hashlib.sha256(f"{version_id}:{row['path']}".encode()).hexdigest(),version_id,str(job.get("datasetId")),row["path"],json.dumps({"count":row["label"]}),row["split"],row["reason"]) for row in reconciliation])
-            db.execute("INSERT OR REPLACE INTO training_runs(run_id,model_key,dataset_version_id,legacy_dataset_id,started_at) VALUES (?,?,?,?,?)",(run_id,"container_count_classifier",version_id,str(job.get("datasetId")) if reconciliation else None,utc_now()))
-            db.commit(); db.close()
-            job.update(datasetVersionId=version_id,datasetSize=len(dataset), classCounts=counts, splitCounts={"train":n_train,"validation":n_val,"test":n_test}, splitDistributions=split_distributions, uniqueTrainingImages=n_train, splitStrategy="Persistent grouped source-image split; legacy crops retain their imported source groups", manualReconciliationCount=len(reconciliation), message="Preparing classifier training."); save_classifier_job(job)
-        arch=job["architecture"]
-        net = models.mobilenet_v3_small(weights=None) if arch == "mobilenet_v3_small" else models.mobilenet_v3_large(weights=None)
-        net.classifier[-1] = nn.Linear(net.classifier[-1].in_features, 2)
-        checkpoint = job.get("initialCheckpoint")
-        if checkpoint:
-            source = next((row for row in classifier_runs() if row.get("id") == checkpoint.get("runId") and row.get("status") == "completed"), None)
-            checkpoint_path = source.get("bestPath" if checkpoint.get("kind") == "best" else "lastPath") if source else None
-            if not checkpoint_path or not Path(checkpoint_path).is_file():
-                raise ValueError("The selected classifier checkpoint is no longer available.")
-            payload = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-            net.load_state_dict(classifier_checkpoint_state(payload, arch, dataset.classes))
-        device=torch.device("cuda" if job["device"]=="cuda" and torch.cuda.is_available() else "cpu"); net.to(device)
-        strategy=job.get("balancingStrategy","none")
-        target=CLASSIFIER_TARGETS[job.get("targetDistribution","70:30")]
-        if strategy == "weighted_sampling":
-            effective_counts={CLASSIFIER_CLASSES[0]:round(n_train*target[0]),CLASSIFIER_CLASSES[1]:n_train-round(n_train*target[0])}
-            effective_train_distribution={"counts":effective_counts,"percentages":{name:round(count*100/n_train,2) for name,count in effective_counts.items()},"total":n_train}
-        else:
-            effective_train_distribution=split_distributions["train"]
-        job.update(effectiveTrainDistribution=effective_train_distribution)
-        save_classifier_job(job)
-        if strategy == "class_weighted_loss":
-            train_counts=[split_distributions["train"]["counts"][name] for name in CLASSIFIER_CLASSES]
-            observed=[count/n_train for count in train_counts]
-            loss_weights=torch.tensor([target[i]/observed[i] for i in range(2)],dtype=torch.float32)
-            loss_weights=loss_weights/loss_weights.mean()
-            criterion=nn.CrossEntropyLoss(weight=loss_weights.to(device))
-        else:
-            criterion=nn.CrossEntropyLoss()
-        optimizer=torch.optim.AdamW(net.parameters(),lr=job["learningRate"])
-        start_epoch = 0
-        best = 0.0
-        history = []
-        resume_run_id = job.get("resumeFromRunId")
-        if resume_run_id:
-            resume_path = classifier_root() / "jobs" / str(resume_run_id) / "resume_state.pt"
-            if not resume_path.is_file():
-                raise ValueError("The selected classifier run has no resumable training state.")
-            resume_state = load_resume_state(resume_path)
-            if resume_state.get("architecture") != arch:
-                raise ValueError("The classifier resume checkpoint is incompatible with this run.")
-            if resume_state.get("classes") != dataset.classes or resume_state.get("trainingConfig", {}).get("datasetId") != job.get("datasetId"):
-                raise ValueError("Classifier resume dataset or class mapping differs from the source run.")
-            net.load_state_dict(resume_state["modelState"])
-            optimizer.load_state_dict(resume_state["optimizerState"])
-            for optimizer_state in optimizer.state.values():
-                for key, value in optimizer_state.items():
-                    if torch.is_tensor(value):
-                        optimizer_state[key] = value.to(device)
-            start_epoch = int(resume_state["epoch"])
-            best = float(resume_state.get("bestMetric", 0.0))
-            history = list(resume_state.get("history", []))
-            restore_rng_states(resume_state.get("rngStates", {}))
-            job.update(resumedFromRunId=resume_run_id, resumeStartEpoch=start_epoch,
-                       epoch=start_epoch, history=history, bestAccuracy=best)
-            save_classifier_job(job)
-            last_payload = {"state_dict": resume_state["modelState"], "architecture": arch,
-                            "classes": dataset.classes, "imageSize": job["imageSize"]}
-            atomic_torch_save(last_payload, root / "last.pt")
-            source_best = classifier_root() / "jobs" / str(resume_run_id) / "best.pt"
-            if source_best.is_file():
-                shutil.copy2(source_best, root / "best.pt")
-            else:
-                atomic_torch_save(last_payload, root / "best.pt")
-        if strategy == "weighted_sampling":
-            weights=classifier_sampling_weights(labels,train_indices,target)
-            train_sampler=WeightedRandomSampler(weights,num_samples=n_train,replacement=True)
-            train_loader=DataLoader(train_set,batch_size=job["batchSize"],sampler=train_sampler,num_workers=0)
-        else:
-            train_loader=DataLoader(train_set,batch_size=job["batchSize"],shuffle=True,num_workers=0)
-        evaluation_loader=lambda subset: DataLoader(subset,batch_size=job["batchSize"],shuffle=False,num_workers=0)
-        train_batches=len(train_loader)
-
-        def stop_at_batch_boundary(epoch_index: int, completed_batches: int) -> None:
-            model_state = {key: value.detach().cpu().clone() for key, value in net.state_dict().items()}
-            atomic_torch_save({"state_dict": model_state, "architecture": arch,
-                               "classes": dataset.classes, "imageSize": job["imageSize"]}, root / "last.pt")
-            resume_payload = build_resume_state(
-                model=net, optimizer=optimizer, scheduler=None, epoch=epoch_index,
-                best_metric=best, history=history, architecture=arch,
-                classes=list(dataset.classes), image_size=job["imageSize"],
-                training_config={key: job.get(key) for key in (
-                    "datasetId", "datasetSource", "epochs", "batchSize", "imageSize",
-                    "learningRate", "architecture", "device", "balancingStrategy",
-                    "targetDistribution", "datasetVersionId")},
-            )
-            atomic_torch_save(resume_payload, root / "resume_state.pt")
-            job.update(status="stopped", epoch=epoch_index, currentStage="train",
-                       batchProgress={"current": completed_batches, "total": train_batches},
-                       finishedAt=utc_now(), updatedAt=utc_now(),
-                       message="Training stopped at a batch boundary; resumable checkpoint saved.")
-            save_classifier_job(job)
-
-        for epoch in range(start_epoch, job["epochs"]):
-            if classifier_stop_requested(run_id):
-                stop_at_batch_boundary(epoch, 0)
-                return
-            net.train(); total=correct=0; loss_sum=0.0
-            for batch_index,(x,y) in enumerate(train_loader,start=1):
-                x,y=x.to(device),y.to(device); optimizer.zero_grad(); logits=net(x); loss=criterion(logits,y); loss.backward(); optimizer.step(); loss_sum+=loss.item()*y.size(0); correct+=(logits.argmax(1)==y).sum().item(); total+=y.size(0)
-                if classifier_stop_requested(run_id):
-                    stop_at_batch_boundary(epoch, batch_index)
-                    return
-                if batch_index % 25 == 0 or batch_index == train_batches:
-                    job.update(epoch=epoch,status="running",currentStage="train",batchProgress={"current":batch_index,"total":train_batches},updatedAt=utc_now(),message=f"Epoch {epoch+1}/{job['epochs']} · batch {batch_index}/{train_batches}")
-                    save_classifier_job(job)
-            net.eval(); vloss=0.; vy=[]; vp=[]
-            with torch.no_grad():
-                for x,y in evaluation_loader(val_set):
-                    logits=net(x.to(device)); vloss+=criterion(logits,y.to(device)).item()*y.size(0); vy.extend(y.tolist()); vp.extend(logits.argmax(1).cpu().tolist())
-                    if classifier_stop_requested(run_id):
-                        stop_at_batch_boundary(epoch, train_batches)
-                        return
-            item={"epoch":epoch+1,"trainLoss":loss_sum/total,"validationLoss":vloss/len(vy),**classifier_metrics(vy,vp)}; history.append(item)
-            model_state = {key: value.detach().cpu().clone() for key, value in net.state_dict().items()}
-            atomic_torch_save({"state_dict":model_state,"architecture":arch,"classes":dataset.classes,"imageSize":job["imageSize"]},root/"last.pt")
-            if item["accuracy"]>=best:
-                best=item["accuracy"]
-                atomic_torch_save({"state_dict":model_state,"architecture":arch,"classes":dataset.classes,"imageSize":job["imageSize"]},root/"best.pt")
-            resume_payload = build_resume_state(
-                model=net, optimizer=optimizer, scheduler=None, epoch=epoch + 1,
-                best_metric=best, history=history, architecture=arch,
-                classes=list(dataset.classes), image_size=job["imageSize"],
-                training_config={key: job.get(key) for key in ("datasetId", "datasetSource", "epochs", "batchSize", "imageSize", "learningRate", "architecture", "device", "balancingStrategy", "targetDistribution", "datasetVersionId")},
-            )
-            atomic_torch_save(resume_payload, root/"resume_state.pt")
-            job.update(epoch=epoch+1,status="running",metrics=item,history=history,bestAccuracy=best,updatedAt=utc_now(),message=f"Epoch {epoch+1}/{job['epochs']}"); save_classifier_job(job)
-            if classifier_stop_requested(run_id):
-                job.update(status="stopped",finishedAt=utc_now(),message="Training stopped at an epoch boundary; resumable checkpoint is available.")
-                save_classifier_job(job)
-                return
-        net.eval(); predictions=[]; actual=[]
-        with torch.no_grad():
-            for x,y in evaluation_loader(test_set): predictions.extend(net(x.to(device)).argmax(1).cpu().tolist()); actual.extend(y.tolist())
-        job.update(status="completed",testMetrics={**classifier_metrics(actual,predictions),"distribution":split_distributions["test"]},updatedAt=utc_now(),message="Training, validation, and held-out testing completed."); save_classifier_job(job)
-    except Exception as error:
-        job.update(status="failed",message=str(error)[:1000],updatedAt=utc_now()); save_classifier_job(job)
-    finally:
-        _active_classifier=None
-
-
-@app.post("/api/classifiers/import")
-async def import_classifier_dataset(file: UploadFile = File(...)):
-    if OBSERVABILITY_ONLY: raise HTTPException(403,"This observability instance is read-only.")
-    raw=await file.read(1024*1024*1024+1)
-    if not raw or len(raw)>1024*1024*1024: raise HTTPException(413,"Dataset archive is empty or exceeds 1 GB")
-    try:
-        archive=zipfile.ZipFile(__import__('io').BytesIO(raw)); members=archive.infolist()
-        if any(Path(m.filename).is_absolute() or ".." in Path(m.filename).parts for m in members): raise ValueError("Unsafe archive path")
-        manifest=next((m.filename for m in members if Path(m.filename).name=="labels.csv"),None)
-        if not manifest: raise ValueError("ZIP must contain labels.csv exported by Container-labeler")
-        import csv, io
-        rows=list(csv.DictReader(io.StringIO(archive.read(manifest).decode("utf-8-sig"))))
-        if not rows or not {"image_path","container_count"}.issubset(rows[0]): raise ValueError("labels.csv needs image_path and container_count columns")
-        dsid=uuid.uuid4().hex; target=classifier_root()/"datasets"/dsid; target.mkdir(parents=True,exist_ok=True)
-        seen=set(); invalid=[]; valid=0; groups={}; crop_metadata={}
-        from PIL import Image
-        for row in rows:
-            image=row.get("image_path",""); label=row.get("container_count","")
-            if image in seen: invalid.append({"image":image,"error":"duplicate manifest entry"}); continue
-            seen.add(image)
-            if label not in {"1","2"}: invalid.append({"image":image,"error":f"invalid label {label!r}"}); continue
-            try:
-                info=next(m for m in members if m.filename==image)
-                payload=archive.read(info)
-                with Image.open(__import__('io').BytesIO(payload)) as im: im.verify()
-                basename=f"{hashlib.sha256(image.encode()).hexdigest()[:12]}-{Path(image).name}"
-                out=target/("1_container" if label=="1" else "2_containers")/basename; out.parent.mkdir(parents=True,exist_ok=True); out.write_bytes(payload); groups[basename]=row.get("source_image_path") or image
-                parent_path=row.get("source_image_path")
-                coordinates=row.get("crop_coordinates") or row.get("crop_box")
-                try: coordinates=json.loads(coordinates) if isinstance(coordinates,str) else coordinates
-                except ValueError: coordinates=None
-                crop_metadata[basename]={"parentSourcePath":parent_path,"cropCoordinates":coordinates}
-                valid+=1
-            except Exception as error: invalid.append({"image":image,"error":str(error)[:180]})
-        counts={name:len(list((target/name).glob("*"))) for name in ("1_container","2_containers")}
-        if not valid: raise ValueError("No readable labeled images found")
-        meta={"datasetId":dsid,"path":str(target),"imageCount":valid,"classCounts":counts,"invalid":invalid}
-        (target/"import.json").write_text(json.dumps({**meta,"invalidCount":len(invalid)},indent=2),encoding="utf-8"); (target/"groups.json").write_text(json.dumps(groups),encoding="utf-8"); (target/"cropMetadata.json").write_text(json.dumps(crop_metadata,indent=2),encoding="utf-8")
-        return meta
-    except HTTPException: raise
-    except Exception as error: raise HTTPException(400,f"Invalid classification dataset: {error}") from error
-
-
-@app.post("/api/classifiers/import-labeler")
-def import_labeler_dataset(request: dict[str, Any] | None = None):
-    if OBSERVABILITY_ONLY: raise HTTPException(403,"This observability instance is read-only.")
-    request=request or {}
-    if not LABELER_DB.is_file(): raise HTTPException(404,"Container-labeler database is not mounted")
-    try:
-        connection=sqlite3.connect(f"file:{LABELER_DB}?mode=ro",uri=True); connection.row_factory=sqlite3.Row
-        query="""SELECT t.id,t.root_name,COUNT(c.container_count) labeled,
-          SUM(c.container_count=1) one_count,SUM(c.container_count=2) two_count
-          FROM text_sessions t JOIN container_counts c ON c.session_id=t.id
-          JOIN text_annotations a ON a.session_id=t.id AND a.path=c.path
-          WHERE a.active=1 AND a.cached_crop_path IS NOT NULL AND c.container_count IN (1,2)
-          GROUP BY t.id ORDER BY labeled DESC"""
-        sessions=connection.execute(query).fetchall()
-        selected=request.get("sessionId")
-        session=next((row for row in sessions if row["id"]==selected),None) if selected else (sessions[0] if sessions else None)
-        if not session: raise ValueError("No labeled container count crops were found")
-        rows=connection.execute("""SELECT a.path,a.source_path,a.cached_crop_path,a.container_box,a.box_index,c.container_count
-          FROM text_annotations a JOIN container_counts c ON c.session_id=a.session_id AND c.path=a.path
-          WHERE a.session_id=? AND a.active=1 AND a.cached_crop_path IS NOT NULL AND c.container_count IN (1,2)
-          ORDER BY a.path""",(session["id"],)).fetchall()
-        connection.close()
-        dsid=uuid.uuid4().hex; target=classifier_root()/"datasets"/dsid; groups={}; crop_metadata={}; invalid=[]; counts={"1_container":0,"2_containers":0}
-        for row in rows:
-            source=(DATASET_ROOT/row["cached_crop_path"]).resolve()
-            if not source.is_relative_to(DATASET_ROOT) or not source.is_file():
-                invalid.append({"image":row["cached_crop_path"],"error":"missing or unsafe crop path"}); continue
-            label="1_container" if row["container_count"]==1 else "2_containers"
-            filename=f"{hashlib.sha256(row['path'].encode()).hexdigest()[:12]}-{source.name}"
-            output=target/label/filename; output.parent.mkdir(parents=True,exist_ok=True); output.symlink_to(source)
-            groups[filename]=row["source_path"] or row["path"]; counts[label]+=1
-            try: crop_coordinates=json.loads(row["container_box"]) if row["container_box"] else None
-            except (TypeError,ValueError): crop_coordinates=None
-            crop_metadata[filename]={"parentSourcePath":row["source_path"],"sourceAnnotationPath":row["path"],"boxIndex":row["box_index"],"cropCoordinates":crop_coordinates}
-        total=sum(counts.values())
-        if not total: raise ValueError("No readable container crops found for the selected labeling session")
-        meta={"datasetId":dsid,"path":str(target),"imageCount":total,"classCounts":counts,"invalid":invalid,"source":"Container-labeler","sessionId":session["id"],"sessionName":session["root_name"]}
-        (target/"groups.json").write_text(json.dumps(groups),encoding="utf-8")
-        (target/"cropMetadata.json").write_text(json.dumps(crop_metadata,indent=2),encoding="utf-8")
-        (target/"import.json").write_text(json.dumps({**meta,"invalidCount":len(invalid)},indent=2),encoding="utf-8")
-        return meta
-    except HTTPException: raise
-    except Exception as error: raise HTTPException(400,f"Could not import Container-labeler labels: {error}") from error
-
-
-@app.get("/api/classifiers/dataset-summary")
-def classifier_dataset_summary(source: str = "server", datasetId: str | None = None):
-    if source == "server":
-        labels = server_container_count_labels(required=True)["labels"].values()
-        counts = {"1_container": sum(value == 1 for value in labels), "2_containers": sum(value == 2 for value in labels)}
-        distribution = classifier_distribution([0] * counts["1_container"] + [1] * counts["2_containers"])
-    elif source == "yolo_crops":
-        info = synchronize_yolo_crop_labels() if not OBSERVABILITY_ONLY else production_matched_classifier_dataset(validate_image_contents=False)
-        split_counts = info["splitCounts"]
-        class_counts = {name: sum(split_counts[split][name] for split in ("train", "val", "test")) for name in CLASSIFIER_CLASSES}
-        distribution = classifier_distribution([0] * class_counts["1_container"] + [1] * class_counts["2_containers"])
-        return {**distribution, "warning": bool(distribution["imbalanceRatio"] and distribution["imbalanceRatio"] >= 2.0),
-                "datasetName": "Production-matched YOLO union crops", "datasetType": "Production-matched YOLO union crops",
-                "datasetRoot": info["datasetRoot"], "totalImages": info["imageCount"], "splitCounts": split_counts,
-                "classCounts": class_counts, "datasetId": info["experimentId"],
-                "labelSource": info.get("metadata", {}).get("label_source", "original frozen YOLO crop labels"),
-                "strategyOptions": ["none", "weighted_sampling", "class_weighted_loss"],
-                "targetOptions": list(CLASSIFIER_TARGETS)}
-    elif source == "imported":
-        if not datasetId or not re.fullmatch(r"[a-f0-9]{32}", datasetId):
-            raise HTTPException(400, "Import a labeled dataset before requesting its summary.")
-        root = (classifier_root() / "datasets" / datasetId).resolve()
-        if not (root / "import.json").is_file():
-            raise HTTPException(404, "Imported classifier dataset not found.")
-        counts = {name: sum(1 for path in (root / name).rglob("*") if path.is_file() and path.suffix.lower() in SUPPORTED) for name in CLASSIFIER_CLASSES}
-    else:
-        raise HTTPException(400, "Choose the server, production-matched YOLO crop, or imported dataset.")
-    if source == "imported":
-        distribution = classifier_distribution([0] * counts["1_container"] + [1] * counts["2_containers"])
-    ratio = distribution["imbalanceRatio"]
-    return {**distribution, "warning": bool(ratio and ratio >= 2.0), "strategyOptions": ["none", "weighted_sampling", "class_weighted_loss"], "targetOptions": list(CLASSIFIER_TARGETS)}
-
-
-@app.post("/api/classifiers/train")
-def start_classifier_training(request: dict[str, Any]):
-    if OBSERVABILITY_ONLY:
-        raise HTTPException(403, "This observability instance is read-only.")
-    resume_run_id = request.get("resumeRunId")
-    if resume_run_id:
-        if not re.fullmatch(r"[a-f0-9]{32}", str(resume_run_id)):
-            raise HTTPException(400, "Choose a valid classifier run to resume.")
-        source_path = classifier_root() / "jobs" / str(resume_run_id) / "job.json"
-        if not source_path.is_file():
-            raise HTTPException(404, "Classifier run not found.")
-        source_job = json.loads(source_path.read_text(encoding="utf-8"))
-        if source_job.get("status") not in {"stopped", "cancelled", "failed", "interrupted"}:
-            raise HTTPException(409, "Only a stopped, failed, or interrupted classifier run can be resumed.")
-        resume_state_path = source_path.parent / "resume_state.pt"
-        if not resume_state_path.is_file():
-            raise HTTPException(409, "This run has no versioned resumable checkpoint. Start a new fine-tune run from best.pt or last.pt.")
-        request = {
-            "datasetSource": source_job.get("datasetSource", "imported"),
-            "datasetId": source_job.get("datasetId"), "epochs": source_job.get("epochs", 30),
-            "batchSize": source_job.get("batchSize", 16), "imageSize": source_job.get("imageSize", 224),
-            "learningRate": source_job.get("learningRate", .001), "architecture": source_job.get("architecture", "mobilenet_v3_small"),
-            "device": source_job.get("device", "cpu"), "balancingStrategy": source_job.get("balancingStrategy", "none"),
-            "targetDistribution": source_job.get("targetDistribution", "70:30"), "resumeRunId": str(resume_run_id),
-        }
-        if source_job.get("epoch", 0) >= source_job.get("epochs", 0):
-            raise HTTPException(409, "The saved classifier checkpoint has no remaining epochs to resume.")
-    dataset_source = request.get("datasetSource", "imported")
-    if dataset_source == "server":
-        dataset_id = "server-verified-counts"
-        dataset_path = str(classifier_root() / "datasets" / "server-pending")
-        dataset_size = None
-        class_counts = None
-    elif dataset_source == "yolo_crops":
-        if int(request.get("imageSize", 224)) != 224:
-            raise HTTPException(400, "The production-matched YOLO crop experiment uses 224×224 input. Set image size to 224.")
-        yolo_info = synchronize_yolo_crop_labels()
-        dataset_id = yolo_info["experimentId"]
-        dataset_path = yolo_info["datasetRoot"]
-        dataset_size = yolo_info["imageCount"]
-        class_counts = {name: sum(yolo_info["splitCounts"][split][name] for split in ("train", "val", "test")) for name in CLASSIFIER_CLASSES}
-    elif dataset_source == "imported":
-        dataset_id = str(request.get("datasetId", ""))
-        if not re.fullmatch(r"[a-f0-9]{32}", dataset_id):
-            raise HTTPException(400, "Import a labeled ZIP dataset first")
-        meta = classifier_root() / "datasets" / dataset_id / "import.json"
-        if not meta.is_file():
-            raise HTTPException(404, "Imported dataset not found")
-        cfg = json.loads(meta.read_text(encoding="utf-8"))
-        dataset_path = str(cfg.get("datasetRoot", cfg.get("path", meta.parent)))
-        dataset_size = cfg.get("imageCount")
-        class_counts = cfg.get("classCounts")
-    else:
-        raise HTTPException(400, "Choose the server, production-matched YOLO crops, or an imported classifier dataset.")
-
-    try:
-        epochs = max(1, min(200, int(request.get("epochs", 30))))
-        batch = max(1, min(64, int(request.get("batchSize", 16))))
-        size = max(96, min(512, int(request.get("imageSize", 224))))
-        learning_rate = float(request.get("learningRate", .001))
-    except Exception as error:
-        raise HTTPException(400, "Invalid training configuration") from error
-    if not .000001 <= learning_rate <= .1:
-        raise HTTPException(400, "Learning rate must be between 0.000001 and 0.1")
-    architecture = request.get("architecture", "mobilenet_v3_small")
-    if not isinstance(architecture, str) or architecture not in {"mobilenet_v3_small", "mobilenet_v3_large"}:
-        raise HTTPException(400, "Unsupported architecture")
-    balancing_strategy = request.get("balancingStrategy", "none")
-    target_distribution = request.get("targetDistribution", "70:30")
-    if balancing_strategy not in {"none", "weighted_sampling", "class_weighted_loss"}:
-        raise HTTPException(400, "Unsupported class balancing strategy")
-    if target_distribution not in CLASSIFIER_TARGETS:
-        raise HTTPException(400, "Unsupported target class distribution")
-
-    initial_checkpoint = None
-    checkpoint_run_id = request.get("checkpointRunId")
-    checkpoint_kind = request.get("checkpointKind", "best")
-    if checkpoint_run_id:
-        if not re.fullmatch(r"[a-f0-9]{32}", str(checkpoint_run_id)) or checkpoint_kind not in {"best", "last"}:
-            raise HTTPException(400, "Choose a valid saved classifier checkpoint")
-        source = next((row for row in classifier_runs() if row.get("id") == checkpoint_run_id and row.get("status") == "completed"), None)
-        if not source:
-            raise HTTPException(404, "Completed classifier run not found")
-        checkpoint_path = source.get("bestPath" if checkpoint_kind == "best" else "lastPath")
-        if not checkpoint_path or not Path(checkpoint_path).is_file():
-            raise HTTPException(404, "Classifier checkpoint not found")
-        if source.get("architecture") != architecture:
-            raise HTTPException(400, "Choose the same architecture as the selected checkpoint")
-        initial_checkpoint = {"runId": checkpoint_run_id, "kind": checkpoint_kind}
-
-    run_id = uuid.uuid4().hex
-    job = {
-        "id": run_id, "modelType": "classifier", "status": "queued", "createdAt": utc_now(),
-        "updatedAt": utc_now(), "datasetPath": dataset_path, "datasetId": dataset_id,
-        "datasetSize": dataset_size, "classCounts": class_counts, "epochs": epochs,
-        "batchSize": batch, "imageSize": size, "learningRate": learning_rate,
-        "architecture": architecture, "device": request.get("device", "cpu"), "epoch": 0,
-        "datasetSource": dataset_source, "balancingStrategy": balancing_strategy,
-        "targetDistribution": target_distribution, "initialCheckpoint": initial_checkpoint,
-        "request": dict(request), "message": "Training queued for the independent worker.",
-    }
-    if resume_run_id:
-        job["resumeFromRunId"] = str(resume_run_id)
-    if initial_checkpoint:
-        job["checkpointSource"] = {"runId": initial_checkpoint["runId"], "kind": initial_checkpoint["kind"]}
-    try:
-        job_queue.create_job(RUNS_DIR, "classifier", job)
-    except FileExistsError as error:
-        raise HTTPException(409, "Generated job ID already exists; retry submission.") from error
-    return job
-
-
-@app.get("/api/classifiers/runs/{run_id}")
-def get_classifier_run(run_id: str):
-    path=classifier_root()/"jobs"/run_id/"job.json"
-    if not re.fullmatch(r"[a-f0-9]{32}",run_id) or not path.is_file(): raise HTTPException(404,"Classifier run not found")
-    job = json.loads(path.read_text(encoding="utf-8"))
-    if job_queue.cancel_requested(path.parent): job["stopRequested"] = True
-    return job
-
-
-@app.post("/api/classifiers/runs/{run_id}/stop")
-def stop_classifier_run(run_id: str):
-    job=get_classifier_run(run_id)
-    if job["status"] not in ACTIVE_TRAINING_STATUSES: raise HTTPException(409,"Classifier run is not active")
-    job_queue.request_cancel(classifier_root() / "jobs" / run_id)
-    job["stopRequested"] = True
-    job["message"] = "Stop requested; training will stop after the current batch."
-    return {"ok":True,"stopRequested":True,"job":job}
-
-
-@app.post("/api/classifiers/runs/{run_id}/resume")
-def resume_classifier_run(run_id: str):
-    return start_classifier_training({"resumeRunId": run_id})
-
-
-@app.get("/api/classifiers/runs/{run_id}/download")
-def download_classifier(run_id: str, kind: str="best"):
-    job=get_classifier_run(run_id)
-    if job.get("status")!="completed" or kind not in {"best","last"}: raise HTTPException(404,"Completed classifier checkpoint not found")
-    path=classifier_root()/"jobs"/run_id/f"{kind}.pt"
-    if not path.is_file(): raise HTTPException(404,"Checkpoint file is missing")
-    return FileResponse(path,filename=f"{run_id}-{kind}.pt",media_type="application/octet-stream")
 
 
 @app.post("/api/checkpoints/upload")
@@ -2547,42 +1647,132 @@ def download_checkpoint(checkpoint_id: str):
     return FileResponse(path, filename=Path(filename).name, media_type="application/octet-stream")
 
 
+def prepare_onnx_input(bgr: Any, input_shape: list[Any] | tuple[Any, ...], fallback_size: int = 1280):
+    import cv2
+    import numpy as np
+
+    h, w = bgr.shape[:2]
+    fixed_hw = (
+        len(input_shape) == 4
+        and isinstance(input_shape[2], int)
+        and isinstance(input_shape[3], int)
+        and input_shape[2] > 0
+        and input_shape[3] > 0
+    )
+    if fixed_hw:
+        in_h, in_w = int(input_shape[2]), int(input_shape[3])
+        scale = min(in_w / w, in_h / h)
+        nw = max(1, min(in_w, int(round(w * scale))))
+        nh = max(1, min(in_h, int(round(h * scale))))
+        canvas = np.full((in_h, in_w, 3), 114, dtype=np.uint8)
+    else:
+        target_size = int(fallback_size or 1280)
+        scale = target_size / max(h, w)
+        nw = max(1, int(round(w * scale)))
+        nh = max(1, int(round(h * scale)))
+        nw32 = (nw + 31) // 32 * 32
+        nh32 = (nh + 31) // 32 * 32
+        canvas = np.full((nh32, nw32, 3), 114, dtype=np.uint8)
+
+    resized = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    canvas[:nh, :nw] = resized
+    rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+    return np.ascontiguousarray(rgb.transpose(2, 0, 1)[None]), scale
+
+
+def decode_onnx_output(raw_output: Any, scale: float, width: int, height: int,
+                       confidence: float, max_det: int = 10):
+    import numpy as np
+
+    arr = np.asarray(raw_output)
+    if arr.ndim == 3 and arr.shape[2] == 6:
+        rows = arr[0]
+        if rows.size == 0:
+            return np.zeros((0, 5), dtype=np.float32)
+        valid = np.isfinite(rows[:, :5]).all(axis=1) & (rows[:, 4] >= confidence)
+        rows = rows[valid]
+        if len(rows) == 0:
+            return np.zeros((0, 5), dtype=np.float32)
+        inv_scale = 1.0 / scale if scale > 0 else 1.0
+        boxes = rows[:, :4].astype(np.float32) * inv_scale
+        boxes[:, [0, 2]] = np.clip(boxes[:, [0, 2]], 0, max(0, width - 1))
+        boxes[:, [1, 3]] = np.clip(boxes[:, [1, 3]], 0, max(0, height - 1))
+        scores = rows[:, 4].astype(np.float32)
+        keep = (boxes[:, 2] > boxes[:, 0]) & (boxes[:, 3] > boxes[:, 1])
+        if not np.any(keep):
+            return np.zeros((0, 5), dtype=np.float32)
+        detections = np.column_stack([boxes[keep], scores[keep]])
+        return detections[np.argsort(-detections[:, 4])][:max_det]
+
+    from sliding_inference_final import decode
+
+    detections = decode(arr, scale, width, height, confidence)
+    if len(detections) == 0:
+        return detections
+    return detections[np.argsort(-detections[:, 4])][:max_det]
+
+
 @app.get("/api/inference/status")
 def inference_status():
-    path = inference_model_path()
+    models = list_onnx_models()
     try:
         import cv2  # noqa: F401
         import numpy  # noqa: F401
         import onnxruntime  # noqa: F401
-        from sliding_inference_final import detect  # noqa: F401
+        from sliding_inference_final import decode  # noqa: F401
         runtime_available = True
     except ImportError:
         runtime_available = False
-    return {"available": path.is_file() and runtime_available, "model": path.name if path.is_file() else None,
-            "runtime": "Multi-scale sliding-window · ONNX Runtime CPU"}
+    return {
+        "available": bool(models) and runtime_available,
+        "model": models[0]["name"] if models else None,
+        "defaultModelId": models[0]["id"] if models else None,
+        "models": [{k: v for k, v in m.items() if k != "path"} for m in models],
+        "runtime": "ONNX Runtime CPU",
+    }
+
+
+def run_onnx_on_bgr(bgr: Any, session: Any, descriptor: dict[str, Any],
+                    confidence: float, max_det: int,
+                    offset: tuple[int, int] = (0, 0),
+                    class_name: str = "container") -> list[dict[str, Any]]:
+    input_meta = session.get_inputs()[0]
+    tensor, scale = prepare_onnx_input(
+        bgr,
+        getattr(input_meta, "shape", ()),
+        int(descriptor.get("imageSize") or 1280),
+    )
+    raw_output = session.run(None, {input_meta.name: tensor})[0]
+    crop_h, crop_w = bgr.shape[:2]
+    detections = decode_onnx_output(raw_output, scale, crop_w, crop_h, confidence, max_det)
+    ox, oy = offset
+    return [
+        {
+            "x1": float(box[0]) + ox,
+            "y1": float(box[1]) + oy,
+            "x2": float(box[2]) + ox,
+            "y2": float(box[3]) + oy,
+            "confidence": float(box[4]),
+            "className": class_name,
+        }
+        for box in detections
+    ]
 
 
 @app.post("/api/inference")
-async def run_onnx_inference(file: UploadFile = File(...), confidence: float = 0.25,
-                            scales: str = "1280,512", overlap: float = 0.4,
-                            ios: float = 0.5, verticality: float = 0.15,
-                            max_det: int = 10, use_slicing: bool = True):
+async def run_onnx_inference(file: UploadFile = File(...), modelId: str | None = None,
+                             castingModelId: str | None = None, confidence: float = 0.25,
+                             max_det: int = 10, cropPadding: float = 0.04):
     started = time.perf_counter()
     suffix = Path(file.filename or "image.jpg").suffix.lower()
     if suffix not in SUPPORTED:
         raise HTTPException(400, "Upload a JPG, PNG, WebP, BMP or TIFF image")
     if not 0.01 <= confidence <= 0.99:
         raise HTTPException(400, "Confidence must be between 0.01 and 0.99")
-    try:
-        scale_values = tuple(int(value.strip()) for value in scales.split(",") if value.strip())
-    except ValueError as error:
-        raise HTTPException(400, "Scales must be comma-separated pixel sizes") from error
-    if not scale_values or len(scale_values) > 8 or any(not 256 <= value <= 1280 for value in scale_values):
-        raise HTTPException(400, "Provide 1–8 scales between 256 and 1280 pixels")
-    if not 0 <= overlap <= 0.8:
-        raise HTTPException(400, "Window overlap must be between 0 and 0.8")
-    if not 0 <= ios <= 1 or not 0 <= verticality <= 1 or not 1 <= max_det <= 100:
-        raise HTTPException(400, "IOS and verticality must be between 0 and 1; max_det must be 1–100")
+    if not 1 <= max_det <= 100:
+        raise HTTPException(400, "max_det must be 1–100")
+    if not 0 <= cropPadding <= 0.25:
+        raise HTTPException(400, "cropPadding must be between 0 and 0.25")
     contents = await file.read(20 * 1024 * 1024 + 1)
     if not contents or len(contents) > 20 * 1024 * 1024:
         raise HTTPException(413, "Image is empty or larger than 20 MB")
@@ -2599,50 +1789,75 @@ async def run_onnx_inference(file: UploadFile = File(...), confidence: float = 0
     except Exception as error:
         raise HTTPException(400, "Uploaded file is not a readable image") from error
 
-    model_path, session = load_inference_session()
+    _, session, descriptor = load_inference_session(modelId)
+    casting_session, casting_descriptor = None, None
+    if castingModelId:
+        _, casting_session, casting_descriptor = load_inference_session(castingModelId)
+
     inference_started = time.perf_counter()
     try:
         import cv2
-        import numpy as np
-        from sliding_inference_final import decode, detect as sliding_detect, preprocess
 
-        # The script's preprocessing and coordinate mapping use OpenCV BGR.
         bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-        if use_slicing:
-            detections, _ = sliding_detect(
-                session, bgr, scales=scale_values, overlap=overlap, conf=confidence,
-                ios=ios, vert_min=verticality, max_det=max_det,
-            )
-        else:
-            height, width = bgr.shape[:2]
-            tensor, scale, _ = preprocess(bgr)
-            detections = decode(session.run(None, {session.get_inputs()[0].name: tensor})[0],
-                                scale, width, height, confidence)
-            detections = detections[np.argsort(-detections[:, 4])][:max_det] if len(detections) else detections
+        height, width = bgr.shape[:2]
+        dataset_source = descriptor.get("datasetSource", "container_detector")
+        class_name = "casting_hole" if dataset_source == "casting_holes" else "container"
+        boxes = run_onnx_on_bgr(bgr, session, descriptor, confidence, max_det, class_name=class_name)
+
+        casting_payload = None
+        if casting_session is not None and casting_descriptor is not None:
+            # Casting holes are detected only inside crops of detected containers.
+            casting_boxes: list[dict[str, Any]] = []
+            for index, box in enumerate(boxes):
+                pad_x = (box["x2"] - box["x1"]) * cropPadding
+                pad_y = (box["y2"] - box["y1"]) * cropPadding
+                cx1 = max(0, math.floor(box["x1"] - pad_x))
+                cy1 = max(0, math.floor(box["y1"] - pad_y))
+                cx2 = min(width, math.ceil(box["x2"] + pad_x))
+                cy2 = min(height, math.ceil(box["y2"] + pad_y))
+                if cx2 <= cx1 or cy2 <= cy1:
+                    continue
+                found = run_onnx_on_bgr(
+                    bgr[cy1:cy2, cx1:cx2],
+                    casting_session,
+                    casting_descriptor,
+                    confidence,
+                    max_det,
+                    offset=(cx1, cy1),
+                    class_name="casting_hole",
+                )
+                for hole in found:
+                    hole["containerIndex"] = index + 1
+                casting_boxes.extend(found)
+            casting_payload = {
+                "boxes": casting_boxes,
+                "count": len(casting_boxes),
+                "model": casting_descriptor["name"],
+                "modelId": casting_descriptor["id"],
+                "detected": bool(casting_boxes),
+                "containersProcessed": len(boxes),
+            }
     except Exception as error:
-        raise HTTPException(500, f"Sliding-window inference failed: {str(error)[:400]}") from error
+        raise HTTPException(500, f"ONNX inference failed: {str(error)[:400]}") from error
     runtime_ms = (time.perf_counter() - inference_started) * 1000
-    boxes = [{"x1": float(box[0]), "y1": float(box[1]), "x2": float(box[2]), "y2": float(box[3]),
-              "confidence": float(box[4]), "className": "container"} for box in detections]
-    return {"width": width, "height": height, "boxes": boxes, "count": len(boxes),
-            "containerDetected": bool(boxes), "model": model_path.name,
-            "runtime": "Multi-scale sliding-window · ONNX Runtime CPU", "slicing": {"enabled": use_slicing,
-                "scales": list(scale_values), "overlap": overlap, "ios": ios,
-                "verticality": verticality, "maxDet": max_det}, "inferenceElapsedMs": round(runtime_ms, 1),
-            "totalElapsedMs": round((time.perf_counter() - started) * 1000, 1)}
+    response = {
+        "width": width, "height": height, "boxes": boxes, "count": len(boxes),
+        "containerDetected": bool(boxes), "model": descriptor["name"],
+        "modelId": descriptor["id"], "datasetSource": dataset_source,
+        "runtime": "ONNX Runtime CPU", "inferenceElapsedMs": round(runtime_ms, 1),
+        "totalElapsedMs": round((time.perf_counter() - started) * 1000, 1),
+    }
+    if casting_payload is not None:
+        response["castingHoles"] = casting_payload
+    return response
 
 
 @app.post("/api/detect")
-async def detect(file: UploadFile = File(...), modelId: str | None = None, classifierId: str | None = None, castingModelId: str | None = None, confidence: float = 0.25, ocrEnabled: bool = False, ocrWholeImage: bool = False, ocrLanguage: str = "en", ocrModel: str = "PP-OCRv4", ocrConfidence: float = 0.25, ocrMode: str = "roi", roiPositions: str = "0,50,100", roiWidth: float = 15, roiHeight: float = 75, roiPadding: float = 2, cropPadding: float = 0.04, ocrRotations: str = "0,90,180,270", ocrMaxAttempts: int = 8, ocrFullFallback: bool = True, ocrContrast: bool = False, ocrGrayscale: bool = False, ocrSharpen: bool = False, ocrUpscale: float = 1, ocrGroundTruth: str = ""):
+async def detect(file: UploadFile = File(...), modelId: str | None = None, castingModelId: str | None = None, confidence: float = 0.25, ocrEnabled: bool = False, ocrWholeImage: bool = False, ocrLanguage: str = "en", ocrModel: str = "PP-OCRv4", ocrConfidence: float = 0.25, ocrMode: str = "roi", roiPositions: str = "0,50,100", roiWidth: float = 15, roiHeight: float = 75, roiPadding: float = 2, cropPadding: float = 0.04, ocrRotations: str = "0,90,180,270", ocrMaxAttempts: int = 8, ocrFullFallback: bool = True, ocrContrast: bool = False, ocrGrayscale: bool = False, ocrSharpen: bool = False, ocrUpscale: float = 1, ocrGroundTruth: str = ""):
     inference_started = time.perf_counter()
     suffix = Path(file.filename or "image.jpg").suffix.lower()
     if suffix not in SUPPORTED:
         raise HTTPException(400, "Upload a JPG, PNG, WebP, BMP or TIFF image")
-    skip_container = modelId == "none"
-    if skip_container:
-        classifierId = None
-        ocrEnabled = False
-        modelId = None
     if not 0.01 <= confidence <= 0.99:
         raise HTTPException(400, "Confidence must be between 0.01 and 0.99")
     if not 0.01 <= ocrConfidence <= 0.99:
@@ -2678,10 +1893,10 @@ async def detect(file: UploadFile = File(...), modelId: str | None = None, class
         inference_contents = normalized_buffer.getvalue()
     except Exception as error:
         raise HTTPException(400, "Uploaded file is not a readable image") from error
-    def run_detector(dataset_source: str, model_id: str | None, class_name: str):
+    def run_detector(dataset_source: str, model_id: str | None, class_name: str, image_bytes: bytes | None = None, offset: tuple[float, float] = (0, 0)):
         path, detector = selected_model(model_id, dataset_source)
         with tempfile.NamedTemporaryFile(suffix=".png") as temporary:
-            temporary.write(inference_contents)
+            temporary.write(image_bytes or inference_contents)
             temporary.flush()
             try:
                 results = detector.predict(source=temporary.name, conf=confidence, device="cpu", verbose=False)
@@ -2691,40 +1906,31 @@ async def detect(file: UploadFile = File(...), modelId: str | None = None, class
         if results[0].boxes is not None:
             for box in results[0].boxes:
                 x1, y1, x2, y2 = [float(value) for value in box.xyxy[0].tolist()]
-                found.append({"x1": x1, "y1": y1, "x2": x2, "y2": y2, "confidence": float(box.conf[0]), "className": class_name})
+                found.append({"x1": x1 + offset[0], "y1": y1 + offset[1], "x2": x2 + offset[0], "y2": y2 + offset[1], "confidence": float(box.conf[0]), "className": class_name})
         return path, found
 
-    checkpoint, boxes = (None, []) if skip_container else run_detector("container_detector", modelId, "container")
-    response = {"width": width, "height": height, "boxes": boxes, "model": Path(checkpoint).name if checkpoint else None, "count": len(boxes), "containerDetected": bool(boxes), "containerSkipped": skip_container}
+    checkpoint, boxes = run_detector("container_detector", modelId, "container")
+    response = {"width": width, "height": height, "boxes": boxes, "model": Path(checkpoint).name, "count": len(boxes), "containerDetected": bool(boxes)}
     if castingModelId:
-        casting_path, casting_boxes = run_detector("casting_holes", None if castingModelId == "latest" else castingModelId, "casting_hole")
-        response["castingHoles"] = {"boxes": casting_boxes, "count": len(casting_boxes), "model": Path(casting_path).name, "detected": bool(casting_boxes)}
+        # Casting holes are detected only inside crops of detected containers.
+        casting_boxes, casting_path = [], None
+        for index, container_box in enumerate(boxes):
+            pad_x = (container_box["x2"] - container_box["x1"]) * cropPadding
+            pad_y = (container_box["y2"] - container_box["y1"]) * cropPadding
+            cx1 = max(0, math.floor(container_box["x1"] - pad_x)); cy1 = max(0, math.floor(container_box["y1"] - pad_y))
+            cx2 = min(width, math.ceil(container_box["x2"] + pad_x)); cy2 = min(height, math.ceil(container_box["y2"] + pad_y))
+            with Image.open(io.BytesIO(inference_contents)) as full_image:
+                crop_buffer = io.BytesIO()
+                full_image.crop((cx1, cy1, cx2, cy2)).save(crop_buffer, format="PNG")
+            casting_path, found = run_detector("casting_holes", None if castingModelId == "latest" else castingModelId, "casting_hole", crop_buffer.getvalue(), (cx1, cy1))
+            for hole in found:
+                hole["containerIndex"] = index + 1
+            casting_boxes.extend(found)
+        if casting_path is None:
+            casting_path, _ = selected_model(None if castingModelId == "latest" else castingModelId, "casting_holes")
+        response["castingHoles"] = {"boxes": casting_boxes, "count": len(casting_boxes), "model": Path(casting_path).name, "detected": bool(casting_boxes), "containersProcessed": len(boxes)}
     # OCR is opt-in per request and runs after the existing detector. Keep failures
-    # local to the OCR result so detector and classifier output remain usable.
-    if classifierId:
-        try:
-            if not boxes:
-                raise ValueError("No container area was detected; count classification was skipped")
-            descriptor=next((row for row in classifier_runs() if row.get("id")==classifierId and row.get("status")=="completed"),None)
-            if not descriptor: raise ValueError("Selected classifier is not a completed run")
-            import torch
-            from PIL import Image
-            from torchvision import models, transforms
-            saved=torch.load(descriptor["bestPath"],map_location="cpu",weights_only=True)
-            arch=saved["architecture"]; classifier=models.mobilenet_v3_small(weights=None) if arch=="mobilenet_v3_small" else models.mobilenet_v3_large(weights=None)
-            classifier.classifier[-1]=torch.nn.Linear(classifier.classifier[-1].in_features,2); classifier.load_state_dict(saved["state_dict"]); classifier.eval()
-            with Image.open(io.BytesIO(inference_contents)) as source:
-                source=source.convert("RGB")
-                if boxes:
-                    # Use the full extent of all detected containers as the
-                    # classifier input. Passing these generator expressions
-                    # directly to int() raises TypeError at runtime.
-                    x1=max(0,min(int(min(b["x1"] for b in boxes)),source.width-1)); y1=max(0,min(int(min(b["y1"] for b in boxes)),source.height-1)); x2=max(x1+1,min(int(max(b["x2"] for b in boxes)),source.width)); y2=max(y1+1,min(int(max(b["y2"] for b in boxes)),source.height)); source=source.crop((x1,y1,x2,y2))
-                prep=transforms.Compose([transforms.Resize((saved["imageSize"],saved["imageSize"])),transforms.ToTensor(),transforms.Normalize([.485,.456,.406],[.229,.224,.225])]); tensor=prep(source).unsqueeze(0)
-            with torch.no_grad(): probs=torch.softmax(classifier(tensor),dim=1)[0].tolist()
-            idx=max(range(2),key=lambda i:probs[i]); response["classification"]={"count":idx+1,"confidence":probs[idx],"probabilities":{"1":probs[0],"2":probs[1]},"model":descriptor.get("name") or f"{descriptor.get('architecture','classifier')} · {descriptor.get('id',classifierId)[:8]}"}
-        except Exception as error:
-            response["classificationError"]=str(error)[:300]
+    # local to the OCR result so detector output remains usable.
     if ocrEnabled:
         from io import BytesIO
         from PIL import Image
@@ -2863,7 +2069,21 @@ def start_onnx_export(checkpoint_id: str, request: ExportRequest):
     global _active_export
     if OBSERVABILITY_ONLY:
         raise HTTPException(403, "This observability instance is read-only.")
-    resolve_checkpoint(checkpoint_id)
+    _, descriptor = resolve_checkpoint(checkpoint_id)
+    dataset_source = "container_detector"
+    checkpoint_name = descriptor.get("name") or descriptor.get("originalName") or checkpoint_id[:8]
+    if descriptor.get("jobId"):
+        try:
+            source_job = read_job(descriptor["jobId"])
+            dataset_source = (
+                source_job.get("datasetSource")
+                or (source_job.get("request") or {}).get("datasetSource")
+                or dataset_source
+            )
+            base_label = Path(str(source_job.get("baseModel", "yolo"))).stem.upper()
+            checkpoint_name = f"{base_label} {descriptor.get('kind', 'best')}.pt · {descriptor['jobId'][:8]}"
+        except HTTPException:
+            pass
     try:
         import onnx  # noqa: F401
     except ImportError as error:
@@ -2872,7 +2092,10 @@ def start_onnx_export(checkpoint_id: str, request: ExportRequest):
         if _active_export:
             raise HTTPException(409, "An ONNX export is already running")
         export_id = uuid.uuid4().hex
-        job = {"id": export_id, "checkpointId": checkpoint_id, "status": "queued", "createdAt": utc_now(), "updatedAt": utc_now(), "imageSize": request.imageSize, "dynamic": request.dynamic, "opset": request.opset, "message": "Export queued."}
+        job = {"id": export_id, "checkpointId": checkpoint_id, "checkpointName": checkpoint_name,
+               "datasetSource": dataset_source, "status": "queued", "createdAt": utc_now(),
+               "updatedAt": utc_now(), "imageSize": request.imageSize, "dynamic": request.dynamic,
+               "opset": request.opset, "message": "Export queued."}
         save_export(job)
         _active_export = export_id
         threading.Thread(target=export_worker, args=(export_id, request), daemon=True).start()
@@ -2969,7 +2192,6 @@ def recover_jobs():
     jobs_dir = RUNS_DIR / "jobs"
     # Job execution belongs to the independent worker. Web startup must never
     # rewrite worker-owned active statuses or infer that its restart interrupted them.
-    classifier_jobs = classifier_root() / "jobs"
     backfill_job_metrics()
     exports_dir = RUNS_DIR / "exports"
     if exports_dir.is_dir():

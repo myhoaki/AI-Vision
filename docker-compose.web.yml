@@ -18,4 +18,3 @@ services:
       - ../container-labeler/data:/labeler-data:ro
       - ./runs:/runs
       - ../Container-Inference:/inference:ro
-      - ./experiments/container-count-yolo-crops-0cb261aa-v1:/app/experiments/container-count-yolo-crops-0cb261aa-v1:ro

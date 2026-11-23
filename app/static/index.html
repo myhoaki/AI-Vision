@@ -1,139 +1,275 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="text-scale" content="scale">
   <meta name="theme-color" content="#101914">
   <title>AI-VIsion-demo · Container detection</title>
-  <link rel="stylesheet" href="/static/style.css?v=16">
+  <link rel="stylesheet" href="/static/style.css?v=compact-175-v2">
 </head>
 <body>
   <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
-  <header class="shell topbar">
-    <a class="brand" href="#detect" aria-label="AI Vision Demo home"><span class="brand-mark">AI</span><span><strong>AI-VIsion-demo</strong><small>Container intelligence workspace</small></span></a>
-    <div class="top-meta"><span class="live-dot"></span><span id="serviceStatus">Connecting to local server</span></div>
+  <header class="topbar">
+    <a class="brand" href="#detect" aria-label="AI Vision Demo home"><span class="brand-mark">AI</span><strong>AI-VIsion-demo</strong></a>
+    <nav class="tabs" aria-label="Workspace sections">
+      <button type="button" class="tab active" data-view="detect" aria-current="page">Detect</button>
+      <button type="button" class="tab" data-view="inference">Inference</button>
+      <button type="button" class="tab" data-view="dataset">Dataset</button>
+      <button type="button" class="tab" data-view="train">Train model</button>
+    </nav>
+    <div class="top-meta">
+      <span class="dataset-pill"><strong id="heroImageCount">—</strong> images</span>
+      <span class="live-dot" aria-hidden="true"></span>
+      <span id="serviceStatus">Connecting…</span>
+    </div>
   </header>
-  <main id="main-content" class="shell">
-    <section class="hero">
-      <div><p class="eyebrow">COMPUTER VISION · YOLO26</p><h1>See every container clearly.</h1><p class="hero-copy">Inspect the labeled dataset, train a container detector, then run it on your own images.</p></div>
-      <div class="hero-stat"><strong id="heroImageCount">—</strong><span>server images<br>available for training</span></div>
-    </section>
-    <nav class="tabs" aria-label="Workspace sections"><button type="button" class="tab active" data-view="detect" aria-current="page">Detect</button><button type="button" class="tab" data-view="inference">Inference</button><button type="button" class="tab" data-view="dataset">Dataset</button><button type="button" class="tab" data-view="train">Train model</button></nav>
 
+  <main id="main-content" class="shell">
     <section id="view-detect" class="view active">
-      <div class="section-heading"><div><p class="eyebrow">CONTAINER DETECTOR</p><h2>Run an image</h2><p>Upload a photo or select one from the server dataset. Inference runs on the server CPU.</p></div><span class="pill" id="modelPill">Checking trained models</span></div>
+      <div class="section-heading compact">
+        <h2>Detect</h2>
+        <span class="pill" id="modelPill">Checking trained models</span>
+      </div>
       <div class="detect-layout">
         <div class="card input-card">
-          <label class="dropzone" id="dropzone" for="imageFile"><span class="upload-icon">↑</span><strong>Choose or drop an image</strong><span>JPG, PNG, WebP or TIFF · up to 20 MB</span><input id="imageFile" type="file" accept="image/jpeg,image/png,image/webp,image/bmp,image/tiff"></label>
-          <div class="control-row"><label>Container detector<select id="modelSelect"><option value="">Latest trained model</option></select></label><label>Casting-hole detector<select id="castingSelect"><option value="">None · skip casting holes</option></select></label><label>Count classifier<select id="classifierSelect"><option value="">None · detection only</option></select></label><label>Confidence <span id="confidenceLabel">0.25</span><input id="confidence" type="range" min="0.05" max="0.90" step="0.05" value="0.25"></label></div>
-          <details class="ocr-settings"><summary>PaddleOCR settings · experimental</summary><div class="ocr-settings-grid"><label class="ocr-toggle"><input id="ocrEnabled" type="checkbox"> Run OCR on detected containers</label><label>Processing mode<select id="ocrMode"><option value="roi">Three relative ROIs</option><option value="container">Full container</option><option value="full">Full image</option></select></label><label>OCR model<select id="ocrModel"><option value="PP-OCRv4">PP-OCRv4 · English</option><option value="PP-OCRv3">PP-OCRv3 · English</option></select></label><label>Language<select id="ocrLanguage"><option value="en">English / alphanumeric</option></select></label><label>OCR confidence <span id="ocrConfidenceLabel">0.25</span><input id="ocrConfidence" type="range" min="0.05" max="0.95" step="0.05" value="0.25"></label><label>ROI centers (%)<input id="roiPositions" value="0,50,100" inputmode="decimal"></label><label>ROI longitudinal width (%)<input id="roiWidth" type="number" min="5" max="75" value="15"></label><label>ROI transverse height (%)<input id="roiHeight" type="number" min="10" max="100" value="75"></label><label>ROI boundary padding (%)<input id="roiPadding" type="number" min="0" max="20" value="2"></label><label>Rotation candidates<select id="ocrRotations"><option value="0,90,180,270">0°, 90°, 180°, 270°</option><option value="0,180">0°, 180°</option><option value="0,90">0°, 90°</option><option value="0">0°</option></select></label><label>Max attempts<input id="ocrMaxAttempts" type="number" min="3" max="32" value="8"></label><label class="ocr-toggle"><input id="ocrFullFallback" type="checkbox" checked> Full-container fallback</label><label class="ocr-toggle"><input id="ocrWholeImage" type="checkbox"> Compare full image</label><label class="ocr-toggle"><input id="ocrContrast" type="checkbox"> Enhance contrast</label><label class="ocr-toggle"><input id="ocrGrayscale" type="checkbox"> Grayscale</label><label class="ocr-toggle"><input id="ocrSharpen" type="checkbox"> Sharpen</label><label>Small text upscale<select id="ocrUpscale"><option value="1">Off</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label><label>Verified ground truth<input id="ocrGroundTruth" placeholder="ABCD1234567" maxlength="15"></label><label class="ocr-toggle"><input id="ocrShowRoi" type="checkbox" checked> Show ROI boundaries</label></div><p class="muted small">Three ROIs are centered at the configured positions along each container’s long axis. All three are processed; the full crop is used only when none yields a check-digit-valid number. Ground truth is optional and exact-match metrics appear only when entered.</p></details>
+          <label class="dropzone" id="dropzone" for="imageFile">
+            <span class="upload-icon" aria-hidden="true">↑</span>
+            <div><strong>Choose or drop an image</strong><span>JPG, PNG, WebP, TIFF · ≤ 20 MB</span></div>
+            <input id="imageFile" type="file" accept="image/jpeg,image/png,image/webp,image/bmp,image/tiff">
+          </label>
+          <div class="control-row">
+            <label>Container detector<select id="modelSelect"><option value="">Latest trained model</option></select></label>
+            <label>Casting-hole detector<select id="castingSelect"><option value="">None · skip casting holes</option></select></label>
+            <label>Confidence <span id="confidenceLabel">0.25</span><input id="confidence" type="range" min="0.05" max="0.90" step="0.05" value="0.25"></label>
+          </div>
+          <details class="ocr-settings">
+            <summary>PaddleOCR settings · experimental</summary>
+            <div class="ocr-settings-grid">
+              <label class="ocr-toggle"><input id="ocrEnabled" type="checkbox"> Run OCR on detected containers</label>
+              <label>Processing mode<select id="ocrMode"><option value="roi">Three relative ROIs</option><option value="container">Full container</option><option value="full">Full image</option></select></label>
+              <label>OCR model<select id="ocrModel"><option value="PP-OCRv4">PP-OCRv4 · English</option><option value="PP-OCRv3">PP-OCRv3 · English</option></select></label>
+              <label>Language<select id="ocrLanguage"><option value="en">English / alphanumeric</option></select></label>
+              <label>OCR confidence <span id="ocrConfidenceLabel">0.25</span><input id="ocrConfidence" type="range" min="0.05" max="0.95" step="0.05" value="0.25"></label>
+              <label>ROI centers (%)<input id="roiPositions" value="0,50,100" inputmode="decimal"></label>
+              <label>ROI longitudinal width (%)<input id="roiWidth" type="number" min="5" max="75" value="15"></label>
+              <label>ROI transverse height (%)<input id="roiHeight" type="number" min="10" max="100" value="75"></label>
+              <label>ROI boundary padding (%)<input id="roiPadding" type="number" min="0" max="20" value="2"></label>
+              <label>Rotation candidates<select id="ocrRotations"><option value="0,90,180,270">0°, 90°, 180°, 270°</option><option value="0,180">0°, 180°</option><option value="0,90">0°, 90°</option><option value="0">0°</option></select></label>
+              <label>Max attempts<input id="ocrMaxAttempts" type="number" min="3" max="32" value="8"></label>
+              <label class="ocr-toggle"><input id="ocrFullFallback" type="checkbox" checked> Full-container fallback</label>
+              <label class="ocr-toggle"><input id="ocrWholeImage" type="checkbox"> Compare full image</label>
+              <label class="ocr-toggle"><input id="ocrContrast" type="checkbox"> Enhance contrast</label>
+              <label class="ocr-toggle"><input id="ocrGrayscale" type="checkbox"> Grayscale</label>
+              <label class="ocr-toggle"><input id="ocrSharpen" type="checkbox"> Sharpen</label>
+              <label>Small text upscale<select id="ocrUpscale"><option value="1">Off</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
+              <label>Verified ground truth<input id="ocrGroundTruth" placeholder="ABCD1234567" maxlength="15"></label>
+              <label class="ocr-toggle"><input id="ocrShowRoi" type="checkbox" checked> Show ROI boundaries</label>
+            </div>
+          </details>
           <button id="detectButton" class="button primary wide" disabled>Detect</button>
-          <p class="muted small" id="detectHint">Train a detector first. The pretrained COCO checkpoint does not include a container class.</p>
+          <p class="muted small" id="detectHint">Train a model first.</p>
         </div>
-        <div class="card result-card"><div class="card-title"><div><p class="eyebrow">PREDICTION</p><h3 id="resultTitle">Waiting for an image</h3></div><span id="resultCount" class="count-badge">—</span></div>
-          <div id="previewEmpty" class="preview-empty"><div class="empty-art">▧</div><p>Your image and container boxes will appear here.</p></div>
-          <div id="previewFrame" class="preview-frame" hidden><img id="previewImage" alt="Image being analyzed"><canvas id="overlay"></canvas></div>
-          <div id="resultMeta" class="result-meta muted">Bounding-box results stay in this session.</div><div id="countResult" class="metric-rows" aria-live="polite"></div><section id="ocrResults" class="ocr-results" aria-live="polite" hidden></section>
+
+        <div class="card result-card">
+          <div class="card-title">
+            <h3 id="resultTitle">Waiting for an image</h3>
+            <span id="resultCount" class="count-badge">—</span>
+          </div>
+          <div id="previewEmpty" class="preview-empty">
+            <div class="empty-art" aria-hidden="true">▧</div>
+            <p>Select an image to preview detections.</p>
+          </div>
+          <div id="previewFrame" class="preview-frame" hidden>
+            <img id="previewImage" alt="Image being analyzed">
+            <canvas id="overlay"></canvas>
+          </div>
+          <div id="resultMeta" class="result-meta muted"></div>
+          <section id="ocrResults" class="ocr-results" aria-live="polite" hidden></section>
         </div>
       </div>
     </section>
 
     <section id="view-inference" class="view" hidden>
-      <div class="section-heading"><div><p class="eyebrow">MULTI-SCALE SLIDING WINDOWS · ONNX RUNTIME · CPU</p><h2>Inference</h2><p>Run overlapping 1280 px and 512 px windows; merge duplicate detections with IOS and filter low-verticality false positives.</p></div><span class="pill" id="inferenceModelPill">Checking model</span></div>
+      <div class="section-heading compact">
+        <h2>ONNX Inference <small class="muted">ONNX Runtime · CPU</small></h2>
+        <span class="pill" id="inferenceModelPill">Checking model</span>
+      </div>
       <div class="detect-layout">
         <div class="card input-card">
-          <label class="dropzone" id="inferenceDropzone" for="inferenceFile"><span class="upload-icon">↑</span><strong>Choose or drop an image</strong><span>JPG, PNG, WebP or TIFF · up to 20 MB</span><input id="inferenceFile" type="file" accept="image/jpeg,image/png,image/webp,image/bmp,image/tiff"></label>
-          <div class="control-row"><label>Confidence <span id="inferenceConfidenceLabel">0.25</span><input id="inferenceConfidence" type="range" min="0.05" max="0.90" step="0.05" value="0.25"></label><label>Window scales <span>1280, 512 px</span></label><label>Window overlap <span id="inferenceOverlapLabel">0.40</span><input id="inferenceOverlap" type="range" min="0" max="0.80" step="0.05" value="0.40"></label><label class="ocr-toggle"><input id="inferenceUseSlicing" type="checkbox" checked> Enable multi-scale windows</label></div>
-          <button id="inferenceButton" class="button primary wide" disabled>Run inference</button><p id="inferenceHint" class="muted small">Checking model availability…</p>
+          <label class="dropzone" id="inferenceDropzone" for="inferenceFile">
+            <span class="upload-icon" aria-hidden="true">↑</span>
+            <div><strong>Choose or drop an image</strong><span>JPG, PNG, WebP, TIFF · ≤ 20 MB</span></div>
+            <input id="inferenceFile" type="file" accept="image/jpeg,image/png,image/webp,image/bmp,image/tiff">
+          </label>
+          <div class="control-row">
+            <label>Container ONNX model<select id="inferenceModelSelect"><option value="">Default ONNX model</option></select></label>
+            <label>Casting-hole ONNX<select id="inferenceCastingSelect"><option value="">None · skip casting holes</option></select></label>
+            <label>Confidence <span id="inferenceConfidenceLabel">0.25</span><input id="inferenceConfidence" type="range" min="0.05" max="0.90" step="0.05" value="0.25"></label>
+          </div>
+          <button id="inferenceButton" class="button primary wide" disabled>Run inference</button>
+          <p id="inferenceHint" class="muted small">Checking model availability…</p>
         </div>
-        <div class="card result-card"><div class="card-title"><div><p class="eyebrow">ONNX PREDICTION</p><h3 id="inferenceResultTitle">Waiting for an image</h3></div><span id="inferenceResultCount" class="count-badge">—</span></div>
-          <div id="inferencePreviewEmpty" class="preview-empty"><div class="empty-art">▧</div><p>Your image and container boxes will appear here.</p></div>
-          <div id="inferencePreviewFrame" class="preview-frame" hidden><img id="inferencePreviewImage" alt="Image being analyzed"><canvas id="inferenceOverlay"></canvas></div>
-          <div id="inferenceResultMeta" class="result-meta muted">Inference results stay in this session.</div>
+
+        <div class="card result-card">
+          <div class="card-title">
+            <h3 id="inferenceResultTitle">Waiting for an image</h3>
+            <span id="inferenceResultCount" class="count-badge">—</span>
+          </div>
+          <div id="inferencePreviewEmpty" class="preview-empty">
+            <div class="empty-art" aria-hidden="true">▧</div>
+            <p>Select an image to preview ONNX detections.</p>
+          </div>
+          <div id="inferencePreviewFrame" class="preview-frame" hidden>
+            <img id="inferencePreviewImage" alt="Image being analyzed">
+            <canvas id="inferenceOverlay"></canvas>
+          </div>
+          <div id="inferenceResultMeta" class="result-meta muted"></div>
         </div>
       </div>
     </section>
 
     <section id="view-dataset" class="view" hidden>
-      <div class="section-heading"><div><p class="eyebrow">MODEL DATASETS</p><h2>Dataset explorer</h2><p>Browse read-only images and annotations, separated by model.</p></div></div>
-      <div class="card dataset-catalog-card"><div class="section-heading compact"><div><p class="eyebrow">SHARED SOURCE DATASET</p><h3>Dataset management</h3><p>Original images are counted once; derived samples and each model's splits are shown separately.</p></div><button id="refreshDatasetCatalog" class="button ghost" type="button">Refresh statistics</button></div><div id="datasetCatalogStats" class="catalog-stats" aria-live="polite"><p class="muted small">Loading shared dataset statistics…</p></div></div>
-      <div class="dataset-tabs" role="tablist" focusgroup="tablist nomemory" aria-label="Dataset model">
-        <button type="button" id="dataset-tab-detection" class="dataset-tab active" role="tab" aria-selected="true" focusgroupstart data-dataset-mode="detection">Container Detection</button>
-        <button type="button" id="dataset-tab-classification" class="dataset-tab" role="tab" aria-selected="false" data-dataset-mode="classification">Container Count Classification</button>
+      <div class="card dataset-catalog-card">
+        <div class="catalog-head">
+          <details class="catalog-disclosure">
+            <summary><strong>Dataset catalog statistics</strong></summary>
+            <div id="datasetCatalogStats" class="catalog-stats" aria-live="polite"><p class="muted small">Loading shared dataset statistics…</p></div>
+          </details>
+          <button id="refreshDatasetCatalog" class="button ghost" type="button">Refresh</button>
+        </div>
       </div>
+
       <div class="dataset-toolbar">
         <label>Search filename<input id="datasetSearch" type="search" placeholder="Filter by filename"></label>
         <label>Filter<select id="datasetFilter"><option value="all">All images</option></select></label>
         <label>Name contains<select id="datasetNameDirection"><option value="all">Any direction</option><option value="left">Left</option><option value="right">Right</option><option value="top">Top</option></select></label>
+        <div class="dataset-pagination">
+          <button id="datasetPrevious" type="button" class="button secondary">Prev</button>
+          <span id="datasetPageStatus" class="muted small"></span>
+          <button id="datasetNext" type="button" class="button secondary">Next</button>
+        </div>
       </div>
+
       <div class="dataset-summary" id="datasetSummary" aria-live="polite"></div>
       <div id="datasetGrid" class="dataset-grid" aria-live="polite"></div>
-      <div class="dataset-pagination"><button id="datasetPrevious" type="button" class="button secondary">Previous</button><span id="datasetPageStatus" class="muted small"></span><button id="datasetNext" type="button" class="button secondary">Next</button></div>
-      <dialog id="datasetImageDialog" class="dataset-dialog" closedby="any" aria-labelledby="datasetDialogTitle"><div class="dataset-dialog-head"><div><strong id="datasetDialogTitle"></strong><span id="datasetDialogLabel" class="muted small"></span></div><button id="datasetDialogClose" class="button ghost" type="button">Close</button></div><div id="datasetDialogImageBox" class="dataset-dialog-image"><img id="datasetDialogImage" alt="Selected dataset image"><canvas id="datasetDialogOverlay"></canvas></div><p id="datasetDialogAnnotation" class="muted small"></p><button id="useDatasetImage" class="button secondary" type="button">Use in Detect</button></dialog>
+
+      <dialog id="datasetImageDialog" class="dataset-dialog" closedby="any" aria-labelledby="datasetDialogTitle">
+        <div class="dataset-dialog-head">
+          <div><strong id="datasetDialogTitle"></strong><span id="datasetDialogLabel" class="muted small"></span></div>
+          <button id="datasetDialogClose" class="button ghost" type="button">Close</button>
+        </div>
+        <div id="datasetDialogImageBox" class="dataset-dialog-image">
+          <img id="datasetDialogImage" alt="Selected dataset image">
+          <canvas id="datasetDialogOverlay"></canvas>
+        </div>
+        <p id="datasetDialogAnnotation" class="muted small"></p>
+        <button id="useDatasetImage" class="button secondary" type="button">Use in Detect</button>
+      </dialog>
     </section>
 
     <section id="view-train" class="view" hidden>
-      <div class="section-heading training-models-heading"><div><p class="eyebrow">MODEL WORKSPACE</p><h2>Training Models</h2><p>Independent pipelines for container detection, casting-hole detection, and container counting.</p></div></div>
-      <div class="checkpoint-filters train-subtabs" role="tablist" focusgroup="tablist nomemory" aria-label="Training pipelines"><button type="button" id="train-tab-detector" role="tab" class="filter-button active" data-train-tab="detector" aria-selected="true" focusgroupstart>Container Detector</button><button type="button" id="train-tab-casting" role="tab" class="filter-button" data-train-tab="casting_holes" aria-selected="false">Casting Holes Detection</button><button type="button" id="train-tab-classifier" role="tab" class="filter-button" data-train-tab="classifier" aria-selected="false">Container Count Classifier</button></div>
-      <section class="classifier-model-section" role="tabpanel" aria-labelledby="train-tab-classifier" hidden>
-        <div class="section-heading detector-heading"><div><p class="eyebrow">SEPARATE CLASSIFICATION PIPELINE</p><h3 id="classifierModelTitle">Container Count Classifier <span class="model-architecture">MobileNetV3</span></h3><p>Classifies an image as containing 1 container or 2 containers using verified Container-Labeler counts or an imported dataset.</p></div></div>
-        <div class="train-layout">
-          <div class="card train-form classifier-form-card">
-            <div class="form-head"><div class="step-number">01</div><div><h3>Classifier setup</h3><p>Configure dataset source, architecture, and class balancing.</p></div></div>
-            <label>Dataset source<select id="classifierDatasetSource"><option value="server">Server dataset · full truck images</option><option value="yolo_crops">Production-matched YOLO union crops · syncs verified labels</option><option value="imported">Imported labeled ZIP dataset</option></select></label>
-            <div id="classifierImportControls" class="classifier-import-controls" hidden><label>Dataset ZIP<input id="classifierZip" type="file" accept=".zip,application/zip"></label><button id="importClassifier" type="button" class="button secondary">Import dataset</button><span id="classifierImportStatus" class="muted small"></span></div>
-            <p id="classifierDatasetHelp" class="classifier-checkpoint-help">Server training uses Container-labeler count labels linked to each original full truck image; detector box counts are not used.</p>
-            <div class="form-grid form-grid-2">
-              <label>Start from<select id="classifierStartMode"><option value="scratch">Train from scratch</option><option value="checkpoint">Start from a saved checkpoint</option></select></label>
-              <label>Architecture<select id="classifierArchitecture"><option value="mobilenet_v3_small">MobileNetV3 Small · recommended</option><option value="mobilenet_v3_large">MobileNetV3 Large</option></select></label>
-            </div>
-            <label id="classifierCheckpointRow" hidden>Classifier checkpoint<select id="classifierCheckpointSelect" disabled><option value="">No completed classifier checkpoints</option></select></label>
-            <p id="classifierCheckpointHelp" class="classifier-checkpoint-help" hidden>Starts a new run using the selected weights; the source run remains unchanged.</p>
-            <div class="form-grid">
-              <label>Epochs<input id="classifierEpochs" type="number" min="1" max="200" value="30"></label>
-              <label>Batch size<input id="classifierBatch" type="number" min="1" max="64" value="16"></label>
-              <label>Image size<input id="classifierSize" type="number" min="96" max="512" value="224"></label>
-            </div>
-            <div class="form-grid form-grid-2">
-              <label>Learning rate<input id="classifierLr" type="number" min="0.000001" max="0.1" step="0.0001" value="0.001"></label>
-              <label>Device<select id="classifierDevice"><option value="cpu">CPU</option><option value="cuda">GPU when available</option></select></label>
-            </div>
-            <fieldset class="class-balancing"><legend>Class Balancing</legend><div id="classifierDatasetSummary" class="classifier-dataset-summary muted small">Loading class distribution…</div><label>Strategy<select id="classifierBalancingStrategy"><option value="none">None · ordinary random sampling</option><option value="weighted_sampling">Weighted Random Sampling</option><option value="class_weighted_loss">Class-weighted loss</option></select></label><label>Target distribution<select id="classifierTargetDistribution"><option value="70:30">70:30 · recommended</option><option value="60:40">60:40</option><option value="50:50">50:50</option></select></label><p class="muted small">Balancing affects training only. Validation and test retain the original distribution.</p></fieldset>
-            <div class="form-actions-row"><button id="startClassifier" type="button" class="button primary wide">Start classifier training</button><button id="stopClassifier" type="button" class="button ghost wide" disabled>Stop</button></div>
-          </div>
-          <div class="card progress-card">
-            <div class="form-head"><div class="step-number muted-step">02</div><div><h3>Classifier progress &amp; runs</h3><p>Live epoch progress and saved MobileNetV3 checkpoints.</p></div></div>
-            <div id="classifierProgress" class="classifier-progress" aria-live="polite"><div class="progress-heading"><strong id="classifierStatus">No classifier selected</strong><span id="classifierEpoch">0 / 0 epochs</span></div><progress id="classifierProgressBar" max="1" value="0"></progress><p id="classifierProgressMessage" class="muted small">Classifier progress and validation metrics will appear here.</p></div>
-            <div id="classifierRuns" class="model-list classifier-runs"></div>
-          </div>
-        </div>
-      </section>
-      <section class="detector-model-section" role="tabpanel" aria-labelledby="train-tab-detector"><div class="section-heading detector-heading"><div><p class="eyebrow">CONTAINER DETECTOR · YOLO26n</p><h2 id="detectorModelTitle">Container Detector</h2><p>Detects containers and draws bounding boxes around them.</p></div><span class="pill amber">CPU training</span></div>
-      <div class="train-layout">
-        <form id="trainForm" class="card train-form">
-          <div class="form-head"><div class="step-number">01</div><div><h3>Training setup</h3><p>Training creates a separate run under this project.</p></div></div>
-          <label id="datasetSourceRow" hidden>Dataset<select id="datasetSource"><option value="container_detector">Container detection · server dataset</option><option value="casting_holes">Casting holes · labeler crops</option></select></label>
-          <label>Training mode<select id="initMode"><option value="base">New model · start from YOLO26 weights</option><option value="finetune">Fine-tune · start a new run from .pt weights</option><option value="resume">Resume · continue an interrupted run from last.pt</option></select></label>
-          <label id="baseModelRow">Base checkpoint<select id="baseModel"><option value="yolo26n.pt">YOLO26n · fastest, recommended</option><option value="yolo26s.pt">YOLO26s · balanced</option><option value="yolo26m.pt">YOLO26m · higher capacity</option></select></label>
-          <label id="checkpointRow" hidden>Saved checkpoint<select id="checkpointSelect"></select></label>
-          <div id="checkpointUploadRow" class="checkpoint-upload" hidden><label for="checkpointFile">Or upload a trusted YOLO .pt checkpoint <input id="checkpointFile" type="file" accept=".pt,application/octet-stream"></label><button id="uploadCheckpoint" type="button" class="button secondary">Upload checkpoint</button><small>Only upload .pt files from a trusted source. PyTorch checkpoint files can contain executable serialized code.</small></div>
-          <div class="form-grid"><label>Epochs<input id="epochs" type="number" min="1" max="300" value="50"></label><label>Image size<input id="imageSize" type="number" min="320" max="1280" step="32" value="640"></label><label>Batch size<input id="batch" type="number" min="1" max="32" value="4"></label></div>
-          <div class="notice"><strong>Training happens on the server.</strong><span>The first run downloads the selected starting weights. CPU training may take a long time. The dataset is split by source image so original and cropped derivatives stay together.</span></div>
-          <button id="startTraining" class="button primary wide">Start training</button><button id="stopTraining" class="button ghost wide" type="button" disabled>Stop training</button>
-        </form>
-        <div class="card progress-card"><div class="form-head"><div class="step-number muted-step">02</div><div><h3>Training progress</h3><p>Close the browser whenever you need. Progress is saved on the server.</p></div></div>
-          <div id="trainingEmpty" class="training-empty"><div class="empty-art">⌁</div><p>No training run yet.</p></div>
-          <div id="trainingState" hidden><div class="progress-heading"><strong id="trainingStatus">Preparing</strong><span id="trainingEpoch">0 / 0 epochs</span></div><progress id="trainingProgress" max="1" value="0"></progress><p id="trainingMessage" class="muted"></p><div id="phaseProgress" class="phase-progress"></div><p class="test-note">Train and validation update every epoch. The held-out test set runs once after training finishes.</p><div id="splitCounts" class="split-counts"></div><div id="metricRows" class="metric-rows"></div><section id="trainingEpochHistory" class="training-epoch-history" hidden aria-live="polite"><div class="history-heading"><strong>Validation metrics by epoch</strong><span id="trainingHistorySummary" class="muted small"></span></div><canvas id="trainingHistoryChart" width="900" height="210" aria-label="Precision, recall, mAP50, and mAP50-95 by epoch"></canvas><div class="history-table-wrap"><table class="history-table"><thead><tr><th>Epoch</th><th>Precision</th><th>Recall</th><th>mAP50</th><th>mAP50–95</th><th>Δ mAP50–95</th></tr></thead><tbody id="trainingHistoryRows"></tbody></table></div><p class="muted small">The change column compares each epoch with the previous epoch. Values come from validation results recorded by the trainer.</p></section></div>
+      <div class="section-heading compact training-models-heading">
+        <h2>Train</h2>
+        <div class="checkpoint-filters train-subtabs" role="tablist" focusgroup="tablist nomemory" aria-label="Training pipelines">
+          <button type="button" id="train-tab-detector" role="tab" class="filter-button active" data-train-tab="detector" aria-selected="true" focusgroupstart>Container Detector</button>
+          <button type="button" id="train-tab-casting" role="tab" class="filter-button" data-train-tab="casting_holes" aria-selected="false">Casting Holes Detection</button>
         </div>
       </div>
-      <div class="card model-list-card"><div class="section-heading compact"><div><p class="eyebrow">MODEL CHECKPOINTS</p><h3>Training runs</h3><p>Each run keeps its own best and last checkpoint. Best is detection-ready only after the completed run passes the app's readiness checks.</p></div><button id="refreshModels" class="button ghost">Refresh</button></div><div class="checkpoint-toolbar"><div class="checkpoint-filters" role="group" aria-label="Filter training runs"><button type="button" class="filter-button active" data-run-filter="all" aria-pressed="true">All</button><button type="button" class="filter-button" data-run-filter="training" aria-pressed="false">Training</button><button type="button" class="filter-button" data-run-filter="completed" aria-pressed="false">Completed</button></div><span id="modelListStatus" class="muted small" role="status" aria-live="polite"></span></div><p class="small muted">Timestamps are stored in UTC and shown in your browser time zone: <span id="localTimezone"></span>.</p><div id="modelList" class="model-list" aria-live="polite"><p class="muted">Loading saved training runs…</p></div><div id="runComparison" class="run-comparison" hidden></div></div>
-      <div class="card model-list-card export-card"><div class="section-heading compact"><div><p class="eyebrow">DEPLOYMENT FORMAT</p><h3>Export ONNX</h3><p>Convert a saved PyTorch checkpoint into a validated ONNX file.</p></div></div>
-        <div class="export-form"><label>Checkpoint<select id="exportCheckpoint"></select></label><label>Image size<select id="exportImageSize"><option>640</option><option>512</option><option>416</option><option>320</option><option>960</option></select></label><label>Opset<select id="exportOpset"><option>17</option><option>18</option><option>12</option><option>13</option><option>14</option><option>15</option><option>16</option><option>19</option><option>20</option><option>21</option><option>22</option><option>23</option></select></label><label class="check-option"><input id="exportDynamic" type="checkbox"> Dynamic image sizes</label><button id="startExport" class="button primary">Export ONNX</button></div>
-        <div id="exportStatus" class="export-status muted">ONNX exports are saved in this project and can be downloaded here.</div>
-      </div></section>
+
+      <section class="detector-model-section" role="tabpanel" aria-labelledby="train-tab-detector">
+        <div class="section-heading compact detector-heading">
+          <div class="heading-inline">
+            <h3 id="detectorModelTitle">Container Detector</h3>
+            <p class="muted small">Detects containers and draws bounding boxes around them.</p>
+          </div>
+          <span class="pill amber">CPU training</span>
+        </div>
+        <div class="train-layout">
+          <form id="trainForm" class="card train-form">
+            <div class="form-head"><h3>Training setup</h3></div>
+            <label id="datasetSourceRow" hidden>Dataset<select id="datasetSource"><option value="container_detector">Container detection · server dataset</option><option value="casting_holes">Casting holes · labeler crops</option></select></label>
+            <label>Training mode<select id="initMode"><option value="base">New model · start from YOLO26 weights</option><option value="finetune">Fine-tune · start a new run from .pt weights</option><option value="resume">Resume · continue an interrupted run from last.pt</option></select></label>
+            <label id="baseModelRow">Base checkpoint<select id="baseModel"><option value="yolo26n.pt">YOLO26n · fastest, recommended</option><option value="yolo26s.pt">YOLO26s · balanced</option><option value="yolo26m.pt">YOLO26m · higher capacity</option></select></label>
+            <label id="checkpointRow" hidden>Saved checkpoint<select id="checkpointSelect"></select></label>
+            <div id="checkpointUploadRow" class="checkpoint-upload" hidden>
+              <label for="checkpointFile">Or upload trusted YOLO .pt <input id="checkpointFile" type="file" accept=".pt,application/octet-stream"></label>
+              <button id="uploadCheckpoint" type="button" class="button secondary">Upload</button>
+              <small>Only upload .pt files from a trusted source.</small>
+            </div>
+            <div class="form-grid">
+              <label>Epochs<input id="epochs" type="number" min="1" max="300" value="50"></label>
+              <label>Image size<input id="imageSize" type="number" min="320" max="1280" step="32" value="640"></label>
+              <label>Batch size<input id="batch" type="number" min="1" max="32" value="4"></label>
+            </div>
+            <div class="notice"><strong>Server CPU training</strong><span>Splits by source image so derivatives stay together.</span></div>
+            <div class="form-actions-row">
+              <button id="startTraining" class="button primary wide">Start training</button>
+              <button id="stopTraining" class="button ghost wide" type="button" disabled>Stop training</button>
+            </div>
+          </form>
+
+          <div class="card progress-card">
+            <div class="form-head"><h3>Training progress</h3></div>
+            <div id="trainingEmpty" class="training-empty">
+              <div class="empty-art" aria-hidden="true">⌁</div>
+              <p>No training run yet.</p>
+            </div>
+            <div id="trainingState" hidden>
+              <div class="progress-heading"><strong id="trainingStatus">Preparing</strong><span id="trainingEpoch">0 / 0 epochs</span></div>
+              <progress id="trainingProgress" max="1" value="0"></progress>
+              <p id="trainingMessage" class="muted"></p>
+              <div id="phaseProgress" class="phase-progress"></div>
+              <div id="splitCounts" class="split-counts"></div>
+              <div id="metricRows" class="metric-rows"></div>
+              <section id="trainingEpochHistory" class="training-epoch-history" hidden aria-live="polite">
+                <div class="history-heading"><strong>Validation metrics by epoch</strong><span id="trainingHistorySummary" class="muted small"></span></div>
+                <canvas id="trainingHistoryChart" width="900" height="210" aria-label="Precision, recall, mAP50, and mAP50-95 by epoch"></canvas>
+                <div class="history-table-wrap">
+                  <table class="history-table">
+                    <thead><tr><th>Epoch</th><th>Precision</th><th>Recall</th><th>mAP50</th><th>mAP50–95</th><th>Δ mAP50–95</th></tr></thead>
+                    <tbody id="trainingHistoryRows"></tbody>
+                  </table>
+                </div>
+              </section>
+            </div>
+          </div>
+        </div>
+
+        <div class="card model-list-card">
+          <div class="section-heading compact">
+            <h3>Training runs</h3>
+            <button id="refreshModels" class="button ghost">Refresh</button>
+          </div>
+          <div class="checkpoint-toolbar">
+            <div class="checkpoint-filters" role="group" aria-label="Filter training runs">
+              <button type="button" class="filter-button active" data-run-filter="all" aria-pressed="true">All</button>
+              <button type="button" class="filter-button" data-run-filter="training" aria-pressed="false">Training</button>
+              <button type="button" class="filter-button" data-run-filter="completed" aria-pressed="false">Completed</button>
+            </div>
+            <span id="modelListStatus" class="muted small" role="status" aria-live="polite"></span>
+          </div>
+          <span id="localTimezone" hidden></span>
+          <div id="modelList" class="model-list" aria-live="polite"><p class="muted">Loading saved training runs…</p></div>
+          <div id="runComparison" class="run-comparison" hidden></div>
+        </div>
+
+        <div class="card model-list-card export-card">
+          <div class="section-heading compact"><h3>Export ONNX</h3></div>
+          <div class="export-form">
+            <label>Checkpoint<select id="exportCheckpoint"></select></label>
+            <label>Image size<select id="exportImageSize"><option>640</option><option>512</option><option>416</option><option>320</option><option>960</option></select></label>
+            <label>Opset<select id="exportOpset"><option>17</option><option>18</option><option>12</option><option>13</option><option>14</option><option>15</option><option>16</option><option>19</option><option>20</option><option>21</option><option>22</option><option>23</option></select></label>
+            <label class="check-option"><input id="exportDynamic" type="checkbox"> Dynamic image sizes</label>
+            <button id="startExport" class="button primary">Export ONNX</button>
+          </div>
+          <div id="exportStatus" class="export-status muted">ONNX exports are saved in this project.</div>
+        </div>
+      </section>
     </section>
-    <footer><span>AI-VIsion-demo</span><span>Read-only dataset · isolated training runs</span></footer>
   </main>
+
   <div id="toast" role="status" class="toast" hidden></div>
-  <script src="/static/app.js?v=20261119-ux"></script>
+  <script src="/static/app.js?v=compact-175-v8"></script>
 </body>
 </html>

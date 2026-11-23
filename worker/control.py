@@ -13,14 +13,14 @@ from app.job_queue import atomic_json, claim_is_stale, claim_path, exclusive_rec
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices={"status", "release-stale"})
-    parser.add_argument("--pipeline", choices={"yolo", "classifier"})
+    parser.add_argument("--pipeline", choices={"yolo"})
     parser.add_argument("--runs-dir", default="/runs")
     parser.add_argument("--max-age-seconds", type=int, default=180)
     parser.add_argument("--confirm-owner-stopped", action="store_true",
                         help="Required after independently verifying the owning worker container is stopped.")
     args = parser.parse_args()
     runs_dir = Path(args.runs_dir)
-    pipelines = [args.pipeline] if args.pipeline else ["yolo", "classifier"]
+    pipelines = [args.pipeline] if args.pipeline else ["yolo"]
     if args.command == "status":
         registry = runs_dir / "worker" / "registry"
         for path in sorted(registry.glob("*.json")) if registry.is_dir() else []:
@@ -58,8 +58,7 @@ def main() -> None:
         path.rename(archive)
         job_id = claim.get("jobId")
         if job_id:
-            relative = "jobs" if args.pipeline == "yolo" else "classifiers/jobs"
-            metadata = runs_dir / relative / str(job_id) / "job.json"
+            metadata = runs_dir / "jobs" / str(job_id) / "job.json"
             if metadata.is_file():
                 job = json.loads(metadata.read_text(encoding="utf-8"))
                 if job.get("status") in {"queued", "preparing", "running", "evaluating"}:

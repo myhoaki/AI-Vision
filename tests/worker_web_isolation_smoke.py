@@ -203,11 +203,11 @@ def main() -> None:
             assert images["total"] == 1 and images["items"] == ["images/lifecycle.jpg"]
             explorer = json.loads(command(["curl", "-fsS", f"http://127.0.0.1:{port}/api/dataset/explorer/detection"]))
             assert explorer["total"] == 1 and explorer["items"][0]["boxCount"] == 1
-            inference = json.loads(command(["curl", "-sS", "-F", f"file=@{image_path}", "-F", "use_slicing=false",
+            inference = json.loads(command(["curl", "-sS", "-F", f"file=@{image_path}",
                                             f"http://127.0.0.1:{port}/api/inference"]))
             if "runtime" not in inference:
-                raise RuntimeError(f"Sliding-window inference compatibility check failed: {inference}")
-            assert inference["model"] == "best.onnx" and inference["runtime"].startswith("Multi-scale sliding-window")
+                raise RuntimeError(f"ONNX inference compatibility check failed: {inference}")
+            assert inference["model"].startswith("best.onnx") and "ONNX Runtime" in inference["runtime"]
             logs = json.loads(command(["curl", "-fsS", f"http://127.0.0.1:{port}/api/training/{active.parent.name}/logs"]))
             assert logs["runId"] == active.parent.name and logs["files"]
             checkpoint = command(["curl", "-fsS", f"http://127.0.0.1:{port}/api/checkpoints/{upload_id}/download"])
