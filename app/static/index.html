@@ -6,17 +6,17 @@
   <meta name="text-scale" content="scale">
   <meta name="theme-color" content="#101914">
   <title>AI-VIsion-demo · Container detection</title>
-  <link rel="stylesheet" href="/static/style.css?v=compact-175-v2">
+  <link rel="stylesheet" href="/static/style.css?v=compact-175-v4">
 </head>
 <body>
   <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
   <header class="topbar">
-    <a class="brand" href="#detect" aria-label="AI Vision Demo home"><span class="brand-mark">AI</span><strong>AI-VIsion-demo</strong></a>
+    <a class="brand" href="#inference" aria-label="AI Vision Demo home"><span class="brand-mark">AI</span><strong>AI-VIsion-demo</strong></a>
     <nav class="tabs" aria-label="Workspace sections">
-      <button type="button" class="tab active" data-view="detect" aria-current="page">Detect</button>
-      <button type="button" class="tab" data-view="inference">Inference</button>
+      <button type="button" class="tab active" data-view="inference" aria-current="page">Inference</button>
       <button type="button" class="tab" data-view="dataset">Dataset</button>
       <button type="button" class="tab" data-view="train">Train model</button>
+      <button type="button" class="tab" data-view="models">Model Explorer</button>
     </nav>
     <div class="top-meta">
       <span class="dataset-pill"><strong id="heroImageCount">—</strong> images</span>
@@ -26,71 +26,7 @@
   </header>
 
   <main id="main-content" class="shell">
-    <section id="view-detect" class="view active">
-      <div class="section-heading compact">
-        <h2>Detect</h2>
-        <span class="pill" id="modelPill">Checking trained models</span>
-      </div>
-      <div class="detect-layout">
-        <div class="card input-card">
-          <label class="dropzone" id="dropzone" for="imageFile">
-            <span class="upload-icon" aria-hidden="true">↑</span>
-            <div><strong>Choose or drop an image</strong><span>JPG, PNG, WebP, TIFF · ≤ 20 MB</span></div>
-            <input id="imageFile" type="file" accept="image/jpeg,image/png,image/webp,image/bmp,image/tiff">
-          </label>
-          <div class="control-row">
-            <label>Container detector<select id="modelSelect"><option value="">Latest trained model</option></select></label>
-            <label>Casting-hole detector<select id="castingSelect"><option value="">None · skip casting holes</option></select></label>
-            <label>Confidence <span id="confidenceLabel">0.25</span><input id="confidence" type="range" min="0.05" max="0.90" step="0.05" value="0.25"></label>
-          </div>
-          <details class="ocr-settings">
-            <summary>PaddleOCR settings · experimental</summary>
-            <div class="ocr-settings-grid">
-              <label class="ocr-toggle"><input id="ocrEnabled" type="checkbox"> Run OCR on detected containers</label>
-              <label>Processing mode<select id="ocrMode"><option value="roi">Three relative ROIs</option><option value="container">Full container</option><option value="full">Full image</option></select></label>
-              <label>OCR model<select id="ocrModel"><option value="PP-OCRv4">PP-OCRv4 · English</option><option value="PP-OCRv3">PP-OCRv3 · English</option></select></label>
-              <label>Language<select id="ocrLanguage"><option value="en">English / alphanumeric</option></select></label>
-              <label>OCR confidence <span id="ocrConfidenceLabel">0.25</span><input id="ocrConfidence" type="range" min="0.05" max="0.95" step="0.05" value="0.25"></label>
-              <label>ROI centers (%)<input id="roiPositions" value="0,50,100" inputmode="decimal"></label>
-              <label>ROI longitudinal width (%)<input id="roiWidth" type="number" min="5" max="75" value="15"></label>
-              <label>ROI transverse height (%)<input id="roiHeight" type="number" min="10" max="100" value="75"></label>
-              <label>ROI boundary padding (%)<input id="roiPadding" type="number" min="0" max="20" value="2"></label>
-              <label>Rotation candidates<select id="ocrRotations"><option value="0,90,180,270">0°, 90°, 180°, 270°</option><option value="0,180">0°, 180°</option><option value="0,90">0°, 90°</option><option value="0">0°</option></select></label>
-              <label>Max attempts<input id="ocrMaxAttempts" type="number" min="3" max="32" value="8"></label>
-              <label class="ocr-toggle"><input id="ocrFullFallback" type="checkbox" checked> Full-container fallback</label>
-              <label class="ocr-toggle"><input id="ocrWholeImage" type="checkbox"> Compare full image</label>
-              <label class="ocr-toggle"><input id="ocrContrast" type="checkbox"> Enhance contrast</label>
-              <label class="ocr-toggle"><input id="ocrGrayscale" type="checkbox"> Grayscale</label>
-              <label class="ocr-toggle"><input id="ocrSharpen" type="checkbox"> Sharpen</label>
-              <label>Small text upscale<select id="ocrUpscale"><option value="1">Off</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
-              <label>Verified ground truth<input id="ocrGroundTruth" placeholder="ABCD1234567" maxlength="15"></label>
-              <label class="ocr-toggle"><input id="ocrShowRoi" type="checkbox" checked> Show ROI boundaries</label>
-            </div>
-          </details>
-          <button id="detectButton" class="button primary wide" disabled>Detect</button>
-          <p class="muted small" id="detectHint">Train a model first.</p>
-        </div>
-
-        <div class="card result-card">
-          <div class="card-title">
-            <h3 id="resultTitle">Waiting for an image</h3>
-            <span id="resultCount" class="count-badge">—</span>
-          </div>
-          <div id="previewEmpty" class="preview-empty">
-            <div class="empty-art" aria-hidden="true">▧</div>
-            <p>Select an image to preview detections.</p>
-          </div>
-          <div id="previewFrame" class="preview-frame" hidden>
-            <img id="previewImage" alt="Image being analyzed">
-            <canvas id="overlay"></canvas>
-          </div>
-          <div id="resultMeta" class="result-meta muted"></div>
-          <section id="ocrResults" class="ocr-results" aria-live="polite" hidden></section>
-        </div>
-      </div>
-    </section>
-
-    <section id="view-inference" class="view" hidden>
+    <section id="view-inference" class="view active">
       <div class="section-heading compact">
         <h2>ONNX Inference <small class="muted">ONNX Runtime · CPU</small></h2>
         <span class="pill" id="inferenceModelPill">Checking model</span>
@@ -125,6 +61,7 @@
             <canvas id="inferenceOverlay"></canvas>
           </div>
           <div id="inferenceResultMeta" class="result-meta muted"></div>
+          <div id="inferenceCountPrediction" class="count-prediction-box" hidden></div>
         </div>
       </div>
     </section>
@@ -144,6 +81,7 @@
         <label>Search filename<input id="datasetSearch" type="search" placeholder="Filter by filename"></label>
         <label>Filter<select id="datasetFilter"><option value="all">All images</option></select></label>
         <label>Name contains<select id="datasetNameDirection"><option value="all">Any direction</option><option value="left">Left</option><option value="right">Right</option><option value="top">Top</option></select></label>
+        <label>Container count<select id="datasetContainerCount"><option value="all">All counts</option><option value="1">1 container</option><option value="2">2 containers</option><option value="unlabeled">Unlabeled</option></select></label>
         <div class="dataset-pagination">
           <button id="datasetPrevious" type="button" class="button secondary">Prev</button>
           <span id="datasetPageStatus" class="muted small"></span>
@@ -164,7 +102,7 @@
           <canvas id="datasetDialogOverlay"></canvas>
         </div>
         <p id="datasetDialogAnnotation" class="muted small"></p>
-        <button id="useDatasetImage" class="button secondary" type="button">Use in Detect</button>
+        <button id="useDatasetImage" class="button secondary" type="button">Use in Inference</button>
       </dialog>
     </section>
 
@@ -258,7 +196,7 @@
           <div class="section-heading compact"><h3>Export ONNX</h3></div>
           <div class="export-form">
             <label>Checkpoint<select id="exportCheckpoint"></select></label>
-            <label>Image size<select id="exportImageSize"><option>640</option><option>512</option><option>416</option><option>320</option><option>960</option></select></label>
+            <label>Image size<select id="exportImageSize"><option>640</option><option>1280</option><option>512</option><option>416</option><option>320</option><option>960</option></select></label>
             <label>Opset<select id="exportOpset"><option>17</option><option>18</option><option>12</option><option>13</option><option>14</option><option>15</option><option>16</option><option>19</option><option>20</option><option>21</option><option>22</option><option>23</option></select></label>
             <label class="check-option"><input id="exportDynamic" type="checkbox"> Dynamic image sizes</label>
             <button id="startExport" class="button primary">Export ONNX</button>
@@ -267,9 +205,107 @@
         </div>
       </section>
     </section>
+
+    <section id="view-models" class="view" hidden>
+      <div class="section-heading compact">
+        <div class="heading-inline">
+          <h2>Model Explorer</h2>
+          <p class="muted small">Register trained .pt models and independently choose the active Container Detection and Casting Hole Detection models for lab testing.</p>
+        </div>
+        <div class="model-explorer-actions-head">
+          <button id="refreshModelExplorer" type="button" class="button ghost">Refresh</button>
+          <button id="openAddModelDialog" type="button" class="button primary">+ Add Model</button>
+        </div>
+      </div>
+
+      <div class="model-explorer-summary">
+        <div class="card explorer-active-card">
+          <span class="eyebrow">Active Container Detection Model</span>
+          <strong id="activeDetectionSummary">None selected</strong>
+        </div>
+        <div class="card explorer-active-card">
+          <span class="eyebrow">Active Casting Hole Detection Model</span>
+          <strong id="activeCastingSummary">None selected</strong>
+        </div>
+      </div>
+
+      <div class="card model-explorer-card">
+        <div class="checkpoint-toolbar">
+          <div class="checkpoint-filters" role="group" aria-label="Filter registered models by type">
+            <button type="button" class="filter-button active" data-explorer-filter="all" aria-pressed="true">All</button>
+            <button type="button" class="filter-button" data-explorer-filter="Container Detection" aria-pressed="false">Container Detection</button>
+            <button type="button" class="filter-button" data-explorer-filter="Casting Hole Detection" aria-pressed="false">Casting Hole Detection</button>
+          </div>
+          <span id="modelExplorerStatus" class="muted small" role="status" aria-live="polite">Loading registered models…</span>
+        </div>
+        <div class="explorer-table-wrap">
+          <table class="model-explorer-table">
+            <thead>
+              <tr>
+                <th>Model name</th>
+                <th>Type</th>
+                <th>Architecture</th>
+                <th>Resolution</th>
+                <th>Model file (.pt)</th>
+                <th>Size</th>
+                <th>Date added</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="modelExplorerRows"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <dialog id="addModelDialog" class="dataset-dialog model-dialog" closedby="any" aria-labelledby="addModelTitle">
+        <div class="dataset-dialog-head">
+          <strong id="addModelTitle">Add Model to Explorer</strong>
+          <button id="closeAddModelDialog" type="button" class="button ghost">Cancel</button>
+        </div>
+        <form id="addModelForm" class="add-model-form">
+          <label>Available .pt checkpoint
+            <select id="addModelFileSelect" required></select>
+          </label>
+          <label>Display name
+            <input id="addModelName" type="text" required placeholder="e.g. Container YOLO26n · Run 92c69c29">
+          </label>
+          <div class="form-grid">
+            <label>Model type
+              <select id="addModelType" required>
+                <option value="Container Detection">Container Detection</option>
+                <option value="Casting Hole Detection">Casting Hole Detection</option>
+              </select>
+            </label>
+            <label>Architecture
+              <input id="addModelArch" type="text" list="architectureSuggestions" placeholder="YOLO26n, YOLO26s…" required>
+              <datalist id="architectureSuggestions">
+                <option value="YOLO26n"></option>
+                <option value="YOLO26s"></option>
+                <option value="YOLO26m"></option>
+                <option value="YOLO26l"></option>
+                <option value="YOLO26x"></option>
+              </datalist>
+            </label>
+          </div>
+          <p class="muted small">Registers the existing server checkpoint path in place without duplicating the .pt file.</p>
+          <div class="form-actions-row">
+            <button id="submitAddModel" type="submit" class="button primary wide">Register Model</button>
+          </div>
+        </form>
+      </dialog>
+
+      <dialog id="modelDetailsDialog" class="dataset-dialog model-dialog" closedby="any" aria-labelledby="modelDetailsTitle">
+        <div class="dataset-dialog-head">
+          <strong id="modelDetailsTitle">Model Details</strong>
+          <button id="closeModelDetailsDialog" type="button" class="button ghost">Close</button>
+        </div>
+        <dl id="modelDetailsContent" class="model-details-list"></dl>
+      </dialog>
+    </section>
   </main>
 
   <div id="toast" role="status" class="toast" hidden></div>
-  <script src="/static/app.js?v=compact-175-v8"></script>
+  <script src="/static/app.js?v=compact-175-v17"></script>
 </body>
 </html>

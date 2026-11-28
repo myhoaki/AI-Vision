@@ -347,6 +347,84 @@ class CheckpointRunTests(unittest.TestCase):
             )
             self.assertEqual(bad.status_code, 404)
 
+    def test_model_explorer_crud_independent_selection_and_active_removal_guard(self):
+        det1 = "1" * 32
+        det2 = "2" * 32
+        cast1 = "3" * 32
+        self.make_run(det1, "completed", baseModel="yolo26n.pt", datasetSource="container_detector")
+        self.make_run(det2, "completed", baseModel="yolo26s.pt", datasetSource="container_detector")
+        self.make_run(cast1, "completed", baseModel="yolo26n.pt", datasetSource="casting_holes")
+
+        snap = main.get_model_explorer()
+        self.assertEqual(len(snap["models"]), 3)
+        self.assertIsNotNone(snap["activeDetectionModelId"])
+        self.assertIsNotNone(snap["activeCastingModelId"])
+
+        # Add last.pt from det2 without duplicating file
+        rel_last = f"jobs/{det2}/results/container/weights/last.pt"
+        added = main.add_model_explorer_entry(main.ModelExplorerAddRequest(
+            relativePath=rel_last,
+            name="YOLO26s Lab Last",
+            modelType="Container Detection",
+            architecture="YOLO26s",
+        ))
+        new_id = added["model"]["id"]
+        self.assertEqual(added["model"]["status"], "Available")
+        self.assertTrue((main.RUNS_DIR / rel_last).is_file())
+
+        # Selecting a Container Detection model leaves activeCastingModelId unchanged
+        prev_cast = added["activeCastingModelId"]
+        selected = main.select_model_explorer_entry(main.ModelExplorerSelectRequest(modelId=new_id))
+        self.assertEqual(selected["activeDetectionModelId"], new_id)
+        self.assertEqual(selected["activeCastingModelId"], prev_cast)
+
+        # Cannot remove active model until another model is selected
+        with self.assertRaises(HTTPException) as err:
+            main.remove_model_explorer_entry(new_id)
+        self.assertEqual(err.exception.status_code, 409)
+
+        # Switch back to another container detection model, then remove YOLO26s Lab Last without deleting .pt
+        other_det = next(m["id"] for m in selected["models"] if m["modelType"] == "Container Detection" and m["id"] != new_id)
+        main.select_model_explorer_entry(main.ModelExplorerSelectRequest(modelId=other_det))
+        after_remove = main.remove_model_explorer_entry(new_id)
+        self.assertFalse(any(m["id"] == new_id for m in after_remove["models"]))
+        self.assertTrue((main.RUNS_DIR / rel_last).is_file())
+        self.assertTrue(main.model_explorer_registry_path().is_file())
+
+    def test_container_count_prediction_from_casting_holes(self):
+        one_box = [{"x1": 10, "y1": 10, "x2": 100, "y2": 100, "confidence": 0.9}]
+
+        pred_two_holes = main.predict_container_count(
+            one_box,
+            {
+                "boxes": [
+                    {"x1": 20, "y1": 20, "x2": 30, "y2": 30, "confidence": 0.85},
+                    {"x1": 40, "y1": 20, "x2": 50, "y2": 30, "confidence": 0.82},
+                ],
+                "count": 2,
+            },
+        )
+        self.assertEqual(pred_two_holes["predictedCount"], 2)
+        self.assertEqual(pred_two_holes["castingHoleCount"], 2)
+        self.assertGreater(pred_two_holes["probabilities"]["2_containers"], pred_two_holes["probabilities"]["1_container"])
+
+        pred_one_hole = main.predict_container_count(
+            one_box,
+            {"boxes": [{"x1": 20, "y1": 20, "x2": 30, "y2": 30, "confidence": 0.85}], "count": 1},
+        )
+        self.assertEqual(pred_one_hole["predictedCount"], 1)
+        self.assertEqual(pred_one_hole["castingHoleCount"], 1)
+        self.assertTrue(pred_one_hole["castingHolesDetected"])
+        self.assertGreater(pred_one_hole["probabilities"]["1_container"], pred_one_hole["probabilities"]["2_containers"])
+
+        pred_no_holes = main.predict_container_count(one_box, {"boxes": [], "count": 0})
+        self.assertEqual(pred_no_holes["predictedCount"], 1)
+        self.assertFalse(pred_no_holes["castingHolesDetected"])
+        self.assertGreater(pred_no_holes["probabilities"]["1_container"], pred_no_holes["probabilities"]["2_containers"])
+
+        pred_empty = main.predict_container_count([], {"boxes": [], "count": 0})
+        self.assertEqual(pred_empty["predictedCount"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

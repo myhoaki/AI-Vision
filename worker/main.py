@@ -93,7 +93,8 @@ def execute_job(pipeline: str, metadata: Path, owner: dict[str, Any]) -> None:
             save_job(metadata, job)
         elif pipeline == "yolo":
             request_data = job.get("request") or {key: job.get(key) for key in
-                ("epochs", "imageSize", "batch", "baseModel", "initMode", "checkpointId")}
+                ("epochs", "imageSize", "batch", "baseModel", "initMode", "checkpointId", "datasetSource", "rect", "mosaic")
+                if job.get(key) is not None}
             request = training_runtime.TrainRequest(**request_data)
             training_runtime.train_worker(job_id, request)
         else:

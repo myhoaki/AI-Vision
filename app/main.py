@@ -24,9 +24,17 @@ from typing import Any
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr, model_validator
 from app import dataset_catalog
+from app import inference_pipeline
 from app import job_queue
+from app import training_config
+
+crop_container_region = inference_pipeline.crop_container_region
+decode_onnx_output = inference_pipeline.decode_onnx_output
+prepare_onnx_input = inference_pipeline.prepare_onnx_input
+resolve_stage_image_size = inference_pipeline.resolve_stage_image_size
+run_onnx_on_bgr = inference_pipeline.run_onnx_on_bgr
 
 ROOT = Path(__file__).parent
 DATASET_ROOT = Path(os.getenv("DATASET_ROOT", "/dataset")).resolve()
@@ -37,6 +45,7 @@ _catalog_lock = threading.RLock()
 _active_training: str | None = None
 _model_lock = threading.Lock()
 _loaded_model: tuple[str, Any] | None = None
+_model_explorer_lock = threading.RLock()
 _onnx_model_lock = threading.Lock()
 _onnx_sessions: dict[str, tuple[int, Any]] = {}
 _explorer_lock = threading.Lock()
@@ -68,7 +77,7 @@ def list_onnx_models() -> list[dict[str, Any]]:
             "source": "container-inference",
             "checkpointId": None,
             "datasetSource": "container_detector",
-            "imageSize": 1280,
+            "imageSize": int(os.getenv("INFERENCE_MODEL_IMAGE_SIZE", "1280")),
             "dynamic": True,
             "opset": 17,
             "sizeBytes": default_path.stat().st_size,
@@ -92,8 +101,10 @@ def list_onnx_models() -> list[dict[str, Any]]:
         cp = checkpoint_lookup.get(checkpoint_id)
         dataset_source = export.get("datasetSource") or (cp.get("datasetSource") if cp else None)
         checkpoint_label = export.get("checkpointName") or (cp["name"] if cp else None)
+        is_dynamic = bool(export.get("dynamic"))
+        source_job: dict[str, Any] = {}
         match = re.fullmatch(r"([a-f0-9]{32})-(best|last)", checkpoint_id)
-        if match and (not dataset_source or not checkpoint_label):
+        if match and (not dataset_source or not checkpoint_label or is_dynamic):
             try:
                 source_job = read_job(match.group(1))
                 dataset_source = dataset_source or source_job.get("datasetSource") or (source_job.get("request") or {}).get("datasetSource")
@@ -105,10 +116,14 @@ def list_onnx_models() -> list[dict[str, Any]]:
         dataset_source = dataset_source or "container_detector"
         checkpoint_label = checkpoint_label or (checkpoint_id[:8] if checkpoint_id else "Exported ONNX")
         prefix = "Casting holes · " if dataset_source == "casting_holes" else ""
-        image_size = int(export.get("imageSize") or 640)
+        if is_dynamic:
+            image_size = int(source_job.get("imageSize") or (source_job.get("request") or {}).get("imageSize") or 1280)
+        else:
+            image_size = int(export.get("imageSize") or 640)
+        size_label = "dynamic" if is_dynamic else f"{image_size}px"
         models.append({
             "id": export_id,
-            "name": f"{prefix}{checkpoint_label} · {image_size}px · {export_id[:8]}",
+            "name": f"{prefix}{checkpoint_label} · {size_label} · {export_id[:8]}",
             "filename": onnx_path.name,
             "source": "training-export",
             "checkpointId": checkpoint_id or None,
@@ -143,7 +158,14 @@ def load_inference_session(model_id: str | None = None) -> tuple[Path, Any, dict
         if cached is None or cached[0] != modified:
             try:
                 import onnxruntime as ort
-                session = ort.InferenceSession(key, providers=["CPUExecutionProvider"])
+                available_providers = ort.get_available_providers()
+                infer_device = os.getenv("INFERENCE_DEVICE", "auto").strip().lower()
+                providers = (
+                    ["CUDAExecutionProvider", "CPUExecutionProvider"]
+                    if infer_device != "cpu" and "CUDAExecutionProvider" in available_providers
+                    else ["CPUExecutionProvider"]
+                )
+                session = ort.InferenceSession(key, providers=providers)
             except Exception as error:
                 raise HTTPException(503, f"Could not load ONNX inference model: {str(error)[:300]}") from error
             if len(_onnx_sessions) >= 4 and key not in _onnx_sessions:
@@ -395,9 +417,10 @@ def checkpoint_models() -> list[dict[str, Any]]:
                 continue
             best = checkpoint_weight_dir(metadata, job) / "best.pt"
             if best.is_file() and job.get("status") == "completed":
-                source = job.get("datasetSource") or (job.get("request") or {}).get("datasetSource") or "container_detector"
+                source = training_config.normalize_dataset_source(job.get("datasetSource") or (job.get("request") or {}).get("datasetSource"))
                 label = "Casting holes" if source == "casting_holes" else "Container"
-                models.append({"id": job["id"], "datasetSource": source, "name": f"{label} {Path(job.get('baseModel', 'yolo26n.pt')).stem.upper()} · {job['id'][:8]}", "path": str(best), "createdAt": job.get("updatedAt"), "epochs": job.get("epochs"), "metrics": job.get("metrics", {})})
+                image_size = training_config.resolve_training_image_size(job, source)
+                models.append({"id": job["id"], "datasetSource": source, "imageSize": image_size, "name": f"{label} {Path(job.get('baseModel', 'yolo26n.pt')).stem.upper()} · {job['id'][:8]}", "path": str(best), "createdAt": job.get("updatedAt"), "epochs": job.get("epochs"), "metrics": job.get("metrics", {})})
         except (OSError, ValueError, KeyError):
             continue
     return sorted(models, key=lambda model: model.get("createdAt") or "", reverse=True)
@@ -549,12 +572,20 @@ def training_runs() -> list[dict[str, Any]]:
                 readable_time = parsed_time.astimezone().strftime("%b %d, %Y, %H:%M") if parsed_time else None
             except (ValueError, TypeError):
                 readable_time = None
+            dataset_source = training_config.normalize_dataset_source(job.get("datasetSource") or (job.get("request") or {}).get("datasetSource"))
+            task_meta = training_config.task_defaults(dataset_source)
+            resolved_image_size = training_config.resolve_training_image_size(job, dataset_source)
             runs.append({
                 "id": job_id,
                 "shortId": job_id[:8],
                 "name": f"{model_label} Training — {readable_time}" if readable_time else f"{model_label} Training run",
                 "baseModel": model_label,
-                "datasetSource": job.get("datasetSource") or (job.get("request") or {}).get("datasetSource") or "container_detector",
+                "taskType": job.get("taskType") or task_meta["taskType"],
+                "taskLabel": task_meta["label"],
+                "classNames": job.get("classNames") or task_meta["classNames"],
+                "datasetSource": dataset_source,
+                "imageSize": resolved_image_size,
+                "batch": job.get("batch") or (job.get("config") or {}).get("batch") or (job.get("request") or {}).get("batch"),
                 "status": status,
                 "statusLabel": status_label,
                 "message": job.get("message"),
@@ -609,13 +640,16 @@ def list_checkpoints() -> list[dict[str, Any]]:
                     path = weight_dir / f"{kind}.pt"
                     if not path.is_file():
                         continue
+                    dataset_source = training_config.normalize_dataset_source(job.get("datasetSource") or (job.get("request") or {}).get("datasetSource"))
                     checkpoints.append({
                         "id": f"{job_id}-{kind}",
                         "name": f"{Path(job.get('baseModel', 'YOLO')).stem.upper()} {kind}.pt · {job_id[:8]}",
                         "filename": path.name,
                         "kind": kind,
                         "source": "training run",
-                        "datasetSource": job.get("datasetSource") or (job.get("request") or {}).get("datasetSource") or "container_detector",
+                        "datasetSource": dataset_source,
+                        "imageSize": training_config.resolve_training_image_size(job, dataset_source),
+                        "batch": job.get("batch") or (job.get("config") or {}).get("batch") or (job.get("request") or {}).get("batch"),
                         "jobStatus": job.get("status"),
                         "fineTuneAllowed": job.get("status") in FINAL_TRAINING_STATUSES,
                         "resumeAllowed": kind == "last" and job.get("status") in {"failed", "interrupted", "stopped", "cancelled"},
@@ -701,33 +735,380 @@ def save_export(job: dict[str, Any]) -> None:
     os.replace(temporary, path)
 
 
+def model_explorer_registry_path() -> Path:
+    return RUNS_DIR / "model_explorer.json"
+
+
+def format_architecture_label(raw: str | None, fallback: str = "") -> str:
+    value = str(raw or "").strip()
+    if not value:
+        return fallback
+    stem = Path(value).stem
+    lower = stem.lower()
+    if lower.startswith("yolo"):
+        return f"YOLO{stem[4:]}"
+    return stem
+
+
+def discover_available_pt_files(registered_paths: set[str] | None = None) -> list[dict[str, Any]]:
+    registered = registered_paths if registered_paths is not None else set()
+    discovered: list[dict[str, Any]] = []
+    seen_rel: set[str] = set()
+    if not RUNS_DIR.is_dir():
+        return discovered
+
+    jobs_dir = RUNS_DIR / "jobs"
+    if jobs_dir.is_dir():
+        for job_dir in sorted(jobs_dir.iterdir()):
+            if not job_dir.is_dir():
+                continue
+            job_data: dict[str, Any] = {}
+            job_file = job_dir / "job.json"
+            try:
+                if job_file.is_file():
+                    job_data = json.loads(job_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                job_data = {}
+            if job_data.get("resumedBy"):
+                continue
+            job_id = str(job_data.get("id") or job_dir.name)
+            dataset_source = (
+                job_data.get("datasetSource")
+                or (job_data.get("request") or {}).get("datasetSource")
+                or "container_detector"
+            )
+            arch = format_architecture_label(job_data.get("baseModel"), "YOLO26n")
+            prefix = "Casting holes" if dataset_source == "casting_holes" else "Container"
+            suggested_type = "Casting Hole Detection" if dataset_source == "casting_holes" else "Container Detection"
+            weights_dir = checkpoint_weight_dir(job_file, job_data) if job_data else (job_dir / "results" / "container" / "weights")
+            for kind in ("best", "last"):
+                pt_path = (weights_dir / f"{kind}.pt").resolve()
+                if not pt_path.is_file() or not pt_path.is_relative_to(RUNS_DIR):
+                    continue
+                rel = pt_path.relative_to(RUNS_DIR).as_posix()
+                if rel in seen_rel:
+                    continue
+                seen_rel.add(rel)
+                stat = pt_path.stat()
+                img_size = training_config.resolve_training_image_size(job_data, dataset_source)
+                best_metrics = job_data.get("bestMetrics") or {}
+                discovered.append({
+                    "relativePath": rel,
+                    "filename": pt_path.name,
+                    "sizeBytes": stat.st_size,
+                    "modifiedAt": checkpoint_timestamp(pt_path),
+                    "suggestedName": f"{prefix} {arch} · {job_id[:8]} ({kind}.pt)",
+                    "suggestedType": suggested_type,
+                    "suggestedArchitecture": arch,
+                    "datasetSource": dataset_source,
+                    "imageSize": img_size,
+                    "epochs": job_data.get("epoch") or job_data.get("epochs"),
+                    "bestMap50": best_metrics.get("metrics/mAP50(B)"),
+                    "bestMap5095": best_metrics.get("metrics/mAP50-95(B)"),
+                    "precision": best_metrics.get("metrics/precision(B)"),
+                    "recall": best_metrics.get("metrics/recall(B)"),
+                    "jobId": job_id,
+                    "jobStatus": job_data.get("status"),
+                    "kind": kind,
+                    "registered": rel in registered,
+                })
+
+    uploads_dir = RUNS_DIR / "checkpoints"
+    if uploads_dir.is_dir():
+        for pt_path in sorted(uploads_dir.glob("*.pt")):
+            resolved = pt_path.resolve()
+            if not resolved.is_file() or not resolved.is_relative_to(RUNS_DIR):
+                continue
+            rel = resolved.relative_to(RUNS_DIR).as_posix()
+            if rel in seen_rel:
+                continue
+            seen_rel.add(rel)
+            meta_file = uploads_dir / f"{pt_path.stem}.json"
+            saved: dict[str, Any] = {}
+            try:
+                if meta_file.is_file():
+                    saved = json.loads(meta_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                saved = {}
+            orig_name = str(saved.get("name") or saved.get("originalName") or pt_path.name)
+            inferred_arch = ""
+            lower_name = orig_name.lower()
+            for token, label in (("yolo26n", "YOLO26n"), ("yolo26s", "YOLO26s"), ("yolo26m", "YOLO26m"),
+                                 ("yolo26l", "YOLO26l"), ("yolo26x", "YOLO26x")):
+                if token in lower_name:
+                    inferred_arch = label
+                    break
+            inferred_type = "Casting Hole Detection" if "casting" in lower_name else "Container Detection"
+            stat = resolved.stat()
+            discovered.append({
+                "relativePath": rel,
+                "filename": orig_name,
+                "sizeBytes": stat.st_size,
+                "modifiedAt": saved.get("createdAt") or checkpoint_timestamp(resolved),
+                "suggestedName": Path(orig_name).stem,
+                "suggestedType": inferred_type,
+                "suggestedArchitecture": inferred_arch,
+                "datasetSource": "casting_holes" if inferred_type == "Casting Hole Detection" else "container_detector",
+                "jobId": None,
+                "jobStatus": "uploaded",
+                "kind": "uploaded",
+                "registered": rel in registered,
+            })
+
+    return sorted(discovered, key=lambda item: (item.get("registered", False), -(item.get("sizeBytes") or 0), item["relativePath"]))
+
+
+def save_model_explorer_registry(state: dict[str, Any]) -> None:
+    if OBSERVABILITY_ONLY:
+        return
+    path = model_explorer_registry_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def load_model_explorer_registry(seed_if_missing: bool = True) -> dict[str, Any]:
+    path = model_explorer_registry_path()
+    with _model_explorer_lock:
+        if path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("models"), list):
+                    cleaned = []
+                    for m in data["models"]:
+                        rel = str(m.get("relativePath", ""))
+                        if rel.startswith("classifiers/") or m.get("modelType") == "Classification":
+                            continue
+                        is_casting = (
+                            m.get("modelType") == "Casting Hole Detection"
+                            or m.get("datasetSource") == "casting_holes"
+                        )
+                        cleaned.append({
+                            **m,
+                            "modelType": "Casting Hole Detection" if is_casting else "Container Detection",
+                            "datasetSource": "casting_holes" if is_casting else "container_detector",
+                        })
+                    active_det = data.get("activeDetectionModelId")
+                    active_cast = data.get("activeCastingModelId")
+                    removed_paths = [str(p).strip() for p in (data.get("removedPaths") or []) if str(p).strip()]
+                    if seed_if_missing:
+                        known_paths = {str(m.get("relativePath", "")).strip() for m in cleaned} | set(removed_paths)
+                        added_new = False
+                        for item in discover_available_pt_files():
+                            rel = item["relativePath"]
+                            if item.get("kind") != "best" or item.get("jobStatus") != "completed" or rel in known_paths:
+                                continue
+                            model_type = item["suggestedType"]
+                            cleaned.insert(0, {
+                                "id": uuid.uuid4().hex,
+                                "name": item["suggestedName"],
+                                "modelType": model_type,
+                                "architecture": item["suggestedArchitecture"] or "YOLO26n",
+                                "relativePath": rel,
+                                "imageSize": item.get("imageSize") or training_config.task_defaults(item.get("datasetSource"))["defaultImageSize"],
+                                "addedAt": item.get("modifiedAt") or utc_now(),
+                                "datasetSource": item.get("datasetSource") or (
+                                    "casting_holes" if model_type == "Casting Hole Detection" else "container_detector"
+                                ),
+                            })
+                            known_paths.add(rel)
+                            added_new = True
+                    else:
+                        added_new = False
+                    if active_det and not any(m["id"] == active_det and m["modelType"] == "Container Detection" for m in cleaned):
+                        active_det = None
+                    if active_cast and not any(m["id"] == active_cast and m["modelType"] == "Casting Hole Detection" for m in cleaned):
+                        active_cast = None
+                    state = {
+                        "activeDetectionModelId": active_det,
+                        "activeCastingModelId": active_cast,
+                        "models": cleaned,
+                        "removedPaths": removed_paths,
+                    }
+                    if added_new and not OBSERVABILITY_ONLY:
+                        try:
+                            save_model_explorer_registry(state)
+                        except OSError:
+                            pass
+                    return state
+            except (OSError, ValueError):
+                pass
+        if not seed_if_missing:
+            return {"activeDetectionModelId": None, "activeCastingModelId": None, "models": []}
+
+        seeded_models: list[dict[str, Any]] = []
+        active_det: str | None = None
+        active_cast: str | None = None
+        for item in discover_available_pt_files():
+            if item.get("kind") != "best" or item.get("jobStatus") != "completed":
+                continue
+            model_id = uuid.uuid4().hex
+            model_type = item["suggestedType"]
+            entry = {
+                "id": model_id,
+                "name": item["suggestedName"],
+                "modelType": model_type,
+                "architecture": item["suggestedArchitecture"] or "YOLO26n",
+                "relativePath": item["relativePath"],
+                "addedAt": item.get("modifiedAt") or utc_now(),
+                "datasetSource": item.get("datasetSource") or (
+                    "casting_holes" if model_type == "Casting Hole Detection" else "container_detector"
+                ),
+            }
+            seeded_models.append(entry)
+            if model_type == "Container Detection" and active_det is None:
+                active_det = model_id
+            elif model_type == "Casting Hole Detection" and active_cast is None:
+                active_cast = model_id
+        state = {
+            "activeDetectionModelId": active_det,
+            "activeCastingModelId": active_cast,
+            "models": seeded_models,
+        }
+        if seeded_models and not OBSERVABILITY_ONLY:
+            try:
+                save_model_explorer_registry(state)
+            except OSError:
+                pass
+        return state
+
+
+def enrich_model_explorer_entry(entry: dict[str, Any], active_det: str | None, active_cast: str | None,
+                                discovered_by_rel: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+    rel = str(entry.get("relativePath", "")).strip().lstrip("/")
+    candidate = (RUNS_DIR / rel).resolve() if rel else Path("/nonexistent")
+    valid_path = bool(rel) and candidate.is_relative_to(RUNS_DIR) and candidate.is_file()
+    size_bytes = candidate.stat().st_size if valid_path else 0
+    modified_at = checkpoint_timestamp(candidate) if valid_path else None
+    is_casting = "casting" in str(entry.get("modelType", "")).lower() or entry.get("datasetSource") == "casting_holes"
+    model_type = "Casting Hole Detection" if is_casting else "Container Detection"
+    dataset_source = "casting_holes" if is_casting else "container_detector"
+    model_id = str(entry.get("id", ""))
+    is_active = (model_id == active_cast) if is_casting else (model_id == active_det)
+    status = "Active" if (is_active and valid_path) else ("Available" if valid_path else "Missing")
+    disc = (discovered_by_rel or {}).get(rel) or {}
+    resolved_img_size = entry.get("imageSize") or disc.get("imageSize") or training_config.task_defaults(dataset_source)["defaultImageSize"]
+    return {
+        "id": model_id,
+        "name": str(entry.get("name") or Path(rel).name),
+        "modelType": model_type,
+        "architecture": str(entry.get("architecture") or disc.get("suggestedArchitecture") or "YOLO26n"),
+        "relativePath": rel,
+        "filename": Path(rel).name if rel else "",
+        "sizeBytes": size_bytes,
+        "addedAt": entry.get("addedAt"),
+        "modifiedAt": modified_at,
+        "exists": valid_path,
+        "active": is_active,
+        "status": status,
+        "datasetSource": dataset_source,
+        "imageSize": int(resolved_img_size),
+        "epochs": disc.get("epochs"),
+        "bestMap50": disc.get("bestMap50"),
+        "bestMap5095": disc.get("bestMap5095"),
+        "precision": disc.get("precision"),
+        "recall": disc.get("recall"),
+        "jobId": disc.get("jobId"),
+        "jobStatus": disc.get("jobStatus"),
+        "kind": disc.get("kind") or Path(rel).stem,
+    }
+
+
+def model_explorer_snapshot() -> dict[str, Any]:
+    state = load_model_explorer_registry(seed_if_missing=True)
+    reg_paths = {str(m.get("relativePath", "")).strip() for m in state["models"]}
+    available = discover_available_pt_files(reg_paths)
+    by_rel = {item["relativePath"]: item for item in available}
+    active_det = state.get("activeDetectionModelId")
+    active_cast = state.get("activeCastingModelId")
+    models_list = [
+        enrich_model_explorer_entry(m, active_det, active_cast, by_rel)
+        for m in state["models"]
+    ]
+    return {
+        "models": models_list,
+        "activeDetectionModelId": active_det,
+        "activeCastingModelId": active_cast,
+        "availableFiles": available,
+    }
+
+
 def selected_model(model_id: str | None = None, dataset_source: str = "container_detector") -> tuple[str, Any]:
     global _loaded_model
-    models = [m for m in checkpoint_models() if m.get("datasetSource", "container_detector") == dataset_source]
-    match = next((model for model in models if model["id"] == model_id), None) if model_id else (models[0] if models else None)
-    if not match:
-        raise HTTPException(409 if not models else 404, ("Train a casting-hole detector before running inference" if dataset_source == "casting_holes" else "Train a container detector before running inference") if not models else "Trained model not found")
-    path = match["path"]
+    resolved_path: str | None = None
+
+    state = load_model_explorer_registry(seed_if_missing=False)
+    explorer_models = state.get("models") or []
+    target_source = "casting_holes" if dataset_source == "casting_holes" else "container_detector"
+    active_id = state.get("activeCastingModelId") if target_source == "casting_holes" else state.get("activeDetectionModelId")
+    if model_id:
+        reg_match = next((m for m in explorer_models if m.get("id") == model_id), None)
+        if reg_match:
+            candidate = (RUNS_DIR / str(reg_match.get("relativePath", ""))).resolve()
+            if not candidate.is_relative_to(RUNS_DIR) or not candidate.is_file():
+                raise HTTPException(404, f"Registered model file is missing: {reg_match.get('relativePath')}")
+            resolved_path = str(candidate)
+    elif active_id:
+        reg_match = next((m for m in explorer_models if m.get("id") == active_id), None)
+        if reg_match:
+            candidate = (RUNS_DIR / str(reg_match.get("relativePath", ""))).resolve()
+            if candidate.is_relative_to(RUNS_DIR) and candidate.is_file():
+                resolved_path = str(candidate)
+
+    if not resolved_path:
+        models = [m for m in checkpoint_models() if m.get("datasetSource", "container_detector") == dataset_source]
+        match = next((model for model in models if model["id"] == model_id), None) if model_id else (models[0] if models else None)
+        if not match:
+            raise HTTPException(409 if not models else 404, ("Train a casting-hole detector before running inference" if dataset_source == "casting_holes" else "Train a container detector before running inference") if not models else "Trained model not found")
+        resolved_path = match["path"]
+
     with _model_lock:
-        if _loaded_model and _loaded_model[0] == path:
-            return path, _loaded_model[1]
+        if _loaded_model and _loaded_model[0] == resolved_path:
+            return resolved_path, _loaded_model[1]
         try:
             from ultralytics import YOLO
         except ImportError as error:
             raise HTTPException(503, "Ultralytics is unavailable in this runtime") from error
-        model = YOLO(path)
-        _loaded_model = (path, model)
-        return path, model
+        try:
+            model = YOLO(resolved_path)
+        except Exception as error:
+            raise HTTPException(500, f"Could not load PyTorch detection model: {str(error)[:300]}") from error
+        _loaded_model = (resolved_path, model)
+        return resolved_path, model
 
 
 class TrainRequest(BaseModel):
-    epochs: int = Field(default=50, ge=1, le=300)
-    imageSize: int = Field(default=640, ge=320, le=1280)
-    batch: int = Field(default=4, ge=1, le=32)
-    baseModel: str = Field(default="yolo26n.pt", pattern=r"^yolo26[nsmlx]\.pt$")
+    _explicit_fields: set[str] = PrivateAttr(default_factory=set)
+    epochs: int | None = Field(default=None, ge=1, le=300)
+    imageSize: int | None = Field(default=None, ge=320, le=1280)
+    batch: int | None = Field(default=None, ge=1, le=32)
+    baseModel: str | None = Field(default=None, pattern=r"^yolo26[nsmlx]\.pt$")
     initMode: str = Field(default="base", pattern=r"^(base|finetune|resume)$")
     checkpointId: str | None = None
     datasetSource: str = Field(default="container_detector", pattern=r"^(container_detector|casting_holes)$")
+    rect: bool = False
+    mosaic: float | None = Field(default=None, ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def apply_task_defaults(self) -> "TrainRequest":
+        self._explicit_fields = {k for k in self.model_fields_set if getattr(self, k) is not None}
+        defaults = training_config.task_defaults(self.datasetSource)
+        self.datasetSource = defaults["datasetSource"]
+        if self.epochs is None:
+            self.epochs = int(defaults["defaultEpochs"])
+        if self.imageSize is None:
+            self.imageSize = int(defaults["defaultImageSize"])
+        if self.batch is None:
+            self.batch = int(defaults["defaultBatch"])
+        if self.baseModel is None:
+            self.baseModel = str(defaults["defaultBaseModel"])
+        return self
+
+
+@app.get("/api/training/defaults")
+def training_defaults():
+    return {"tasks": training_config.TASK_TRAINING_DEFAULTS}
 
 
 def label_for(image: Path, image_root: Path, labels_root: Path) -> Path:
@@ -1136,13 +1517,29 @@ def train_worker(job_id: str, request: TrainRequest) -> None:
     global _active_training
     job = read_job(job_id)
     try:
-        job.update(status="preparing", startedAt=job.get("startedAt") or utc_now(), updatedAt=utc_now(), message="Validating labels and creating leakage-aware dataset splits.")
+        task_meta = training_config.task_defaults(request.datasetSource)
+        device = os.getenv("TRAINING_DEVICE", "cpu").strip() or "cpu"
+        use_amp = device.lower() != "cpu"
+        job.update(
+            status="preparing",
+            taskType=task_meta["taskType"],
+            datasetSource=task_meta["datasetSource"],
+            classNames=task_meta["classNames"],
+            imageSize=request.imageSize,
+            batch=request.batch,
+            epochs=request.epochs,
+            totalEpochs=request.epochs,
+            baseModel=request.baseModel,
+            startedAt=job.get("startedAt") or utc_now(),
+            updatedAt=utc_now(),
+            message="Validating labels and creating leakage-aware dataset splits.",
+        )
         save_job(job)
         if request.datasetSource == "casting_holes":
             yaml_path, split_counts, fingerprint, skipped_images, dataset_diagnostics = build_casting_hole_dataset(job_id)
         else:
             yaml_path, split_counts, fingerprint, skipped_images, dataset_diagnostics = build_training_dataset(job_id)
-        job.update(status="running", updatedAt=utc_now(), message=f"Training on CPU. {skipped_images} images with missing or invalid labels were excluded. The first run downloads YOLO26n weights.", splitCounts=split_counts, skippedImages=skipped_images, datasetFingerprint=fingerprint, datasetVersionId=dataset_diagnostics.get("datasetVersionId"), datasetDiagnostics=dataset_diagnostics)
+        job.update(status="running", updatedAt=utc_now(), message=f"Training on {device.upper()} at {request.imageSize}px (batch {request.batch}). {skipped_images} images with missing or invalid labels were excluded.", splitCounts=split_counts, skippedImages=skipped_images, datasetFingerprint=fingerprint, datasetVersionId=dataset_diagnostics.get("datasetVersionId"), datasetDiagnostics=dataset_diagnostics)
         save_job(job)
         from ultralytics import YOLO
         checkpoint_path = None
@@ -1188,7 +1585,7 @@ def train_worker(job_id: str, request: TrainRequest) -> None:
             parent_job = json.loads((RUNS_DIR / "jobs" / str(checkpoint.get("jobId")) / "job.json").read_text(encoding="utf-8"))
             job["resumeParentEpoch"] = int(parent_job.get("epoch") or max((int(row["epoch"]) for row in parent_rows), default=int(checkpoint.get("epoch") or 0)))
         job["environment"] = environment
-        job["config"] = {"mode": request.initMode, "initialModel": str(checkpoint_path) if checkpoint_path else request.baseModel, "datasetYaml": str(yaml_path), "epochs": request.epochs, "imageSize": request.imageSize, "batch": request.batch, "device": "cpu", "workers": 0, "cache": False, "amp": False, "patience": 20, "seed": 42, "deterministic": True, "optimizer": "Ultralytics default (actual runtime optimizer is recorded after trainer initialization)"}
+        job["config"] = {"taskType": task_meta["taskType"], "datasetSource": task_meta["datasetSource"], "classNames": task_meta["classNames"], "mode": request.initMode, "initialModel": str(checkpoint_path) if checkpoint_path else request.baseModel, "datasetYaml": str(yaml_path), "epochs": request.epochs, "imageSize": request.imageSize, "batch": request.batch, "device": device, "workers": 0, "cache": False, "amp": use_amp, "rect": request.rect, "mosaic": request.mosaic, "patience": 20, "seed": 42, "deterministic": True, "optimizer": "Ultralytics default (actual runtime optimizer is recorded after trainer initialization)"}
         job.setdefault("events", [])
         append_job_event(job, "info", start_message, "training")
         save_job(job)
@@ -1307,7 +1704,16 @@ def train_worker(job_id: str, request: TrainRequest) -> None:
             append_job_event(job, "info", "Training stop completed before the next epoch.", "training")
             save_job(job)
             return
-        model.train(data=str(yaml_path), epochs=request.epochs, imgsz=request.imageSize, batch=request.batch, device="cpu", workers=0, cache=False, amp=False, project=str(job_dir / "results"), name="container", exist_ok=True, plots=True, save=True, patience=20, resume=request.initMode == "resume")
+        train_kwargs: dict[str, Any] = {
+            "data": str(yaml_path), "epochs": request.epochs, "imgsz": request.imageSize,
+            "batch": request.batch, "device": device, "workers": 0, "cache": False,
+            "amp": use_amp, "rect": request.rect, "project": str(job_dir / "results"),
+            "name": "container", "exist_ok": True, "plots": True, "save": True,
+            "patience": 20, "resume": request.initMode == "resume",
+        }
+        if request.mosaic is not None:
+            train_kwargs["mosaic"] = request.mosaic
+        model.train(**train_kwargs)
         weight_dir = Path(job.get("checkpointOutputDir")) if job.get("checkpointOutputDir") else job_dir / "results" / "container" / "weights"
         best = weight_dir / "best.pt"
         if training_stop_requested(job_id):
@@ -1328,7 +1734,7 @@ def train_worker(job_id: str, request: TrainRequest) -> None:
         test_model.add_callback("on_val_start", on_val_start)
         test_model.add_callback("on_val_batch_end", on_val_batch_end)
         test_model.add_callback("on_val_end", on_val_end)
-        test_result = test_model.val(data=str(yaml_path), split="test", imgsz=request.imageSize, batch=request.batch, device="cpu", workers=0, plots=True, verbose=False)
+        test_result = test_model.val(data=str(yaml_path), split="test", imgsz=request.imageSize, batch=request.batch, device=device, workers=0, plots=True, verbose=False)
         test_metrics = json_safe({str(key): float(value) for key, value in getattr(test_result, "results_dict", {}).items() if isinstance(value, (int, float))})
         completed_at = utc_now()
         metadata = job_path(job_id)
@@ -1346,8 +1752,9 @@ def train_worker(job_id: str, request: TrainRequest) -> None:
                 elapsed = int((datetime.now(timezone.utc) - datetime.fromisoformat(str(job["startedAt"]).replace("Z", "+00:00"))).total_seconds())
             except ValueError:
                 pass
-        job.update(status="failed", updatedAt=finished_at, finishedAt=finished_at, elapsedSeconds=elapsed, message=str(error)[:1200], failureReason=traceback.format_exc()[-8000:])
-        append_job_event(job, "error", str(error), "training")
+        formatted_error = training_config.format_training_error(error, int(request.imageSize or 640), int(request.batch or 1))
+        job.update(status="failed", updatedAt=finished_at, finishedAt=finished_at, elapsedSeconds=elapsed, message=formatted_error, failureReason=traceback.format_exc()[-8000:])
+        append_job_event(job, "error", formatted_error, "training")
         save_job(job)
     finally:
         with _lock:
@@ -1480,12 +1887,64 @@ def dataset_explorer_page(page: int, page_size: int) -> tuple[int, int]:
     return max(1, page), max(1, min(100, page_size))
 
 
+def labeler_container_count_map() -> dict[str, int]:
+    """Map source image relative paths (and filenames) to container count (1 or 2) from LABELER_DB."""
+    if not LABELER_DB.is_file():
+        return {}
+    counts: dict[str, int] = {}
+    try:
+        conn = sqlite3.connect(f"file:{LABELER_DB}?mode=ro", uri=True, timeout=5)
+        conn.row_factory = sqlite3.Row
+        try:
+            has_counts = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='container_counts'"
+            ).fetchone()
+            if has_counts:
+                rows = conn.execute("""
+                    SELECT COALESCE(NULLIF(a.source_path, ''), c.path) AS src, c.container_count
+                    FROM container_counts c
+                    JOIN text_sessions t ON t.id = c.session_id
+                    LEFT JOIN text_annotations a ON a.session_id = c.session_id AND a.path = c.path
+                    WHERE t.root_name = 'container_images_verified'
+                      AND (a.active IS NULL OR a.active = 1)
+                      AND c.container_count IN (1, 2)
+                """).fetchall()
+                for row in rows:
+                    raw = str(row["src"] or "").replace("\\", "/").split(".__container_box_")[0].lstrip("/")
+                    if not raw or ".." in Path(raw).parts:
+                        continue
+                    cnt = int(row["container_count"])
+                    counts[raw] = max(counts.get(raw, 0), cnt)
+                    name = Path(raw).name
+                    counts[name] = max(counts.get(name, 0), cnt)
+
+            has_source_counts = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_container_counts'"
+            ).fetchone()
+            if has_source_counts:
+                for row in conn.execute("SELECT source_path, container_count FROM source_container_counts").fetchall():
+                    cnt = int(row["container_count"])
+                    if cnt not in (1, 2):
+                        continue
+                    raw = str(row["source_path"] or "").replace("\\", "/").lstrip("/")
+                    if raw and ".." not in Path(raw).parts:
+                        counts[raw] = cnt
+                        counts[Path(raw).name] = cnt
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return {}
+    return counts
+
+
 def dataset_explorer_index() -> dict[str, Any]:
     global _explorer_cache
     image_root = dataset_image_root()
     labels_root = DATASET_ROOT / "labels"
     img_mtime = image_root.stat().st_mtime_ns if image_root.is_dir() else 0
     lbl_mtime = labels_root.stat().st_mtime_ns if labels_root.is_dir() else 0
+    db_key = str(LABELER_DB)
+    db_mtime = LABELER_DB.stat().st_mtime_ns if LABELER_DB.is_file() else 0
     root_key = str(DATASET_ROOT)
     now = time.monotonic()
 
@@ -1496,6 +1955,8 @@ def dataset_explorer_index() -> dict[str, Any]:
             and cached["root"] == root_key
             and cached["imgMtime"] == img_mtime
             and cached["lblMtime"] == lbl_mtime
+            and cached.get("dbKey") == db_key
+            and cached.get("dbMtime") == db_mtime
             and (now - cached["builtAt"]) < _EXPLORER_CACHE_TTL
         ):
             return cached
@@ -1509,8 +1970,9 @@ def dataset_explorer_index() -> dict[str, Any]:
                 rel_labels[rel] = txt
                 stem_labels.setdefault(txt.stem, txt)
 
-    entries: list[tuple[str, str, str, str, int, list[tuple[float, float, float, float]], str | None]] = []
-    total_boxes = annotated_images = total_images = 0
+    count_map = labeler_container_count_map()
+    entries: list[tuple[str, str, str, str, int, list[tuple[float, float, float, float]], str | None, int | None]] = []
+    total_boxes = annotated_images = total_images = one_count = two_count = 0
     for image in list_images():
         total_images += 1
         relative = image.relative_to(DATASET_ROOT).as_posix()
@@ -1528,18 +1990,30 @@ def dataset_explorer_index() -> dict[str, Any]:
         total_boxes += count
         annotated_images += count > 0
         status = "invalid" if error else "annotated" if count else "unannotated"
-        entries.append((relative, image.name, image.name.casefold(), status, count, boxes, error))
+        container_count = count_map.get(relative) or count_map.get(image.name)
+        if container_count == 1:
+            one_count += 1
+        elif container_count == 2:
+            two_count += 1
+        entries.append((relative, image.name, image.name.casefold(), status, count, boxes, error, container_count))
 
     built = {
         "root": root_key,
         "imgMtime": img_mtime,
         "lblMtime": lbl_mtime,
+        "dbKey": db_key,
+        "dbMtime": db_mtime,
         "builtAt": time.monotonic(),
         "stats": {
             "totalImages": total_images,
             "annotatedImages": annotated_images,
             "unannotatedImages": max(0, total_images - annotated_images),
             "totalBoxes": total_boxes,
+        },
+        "countStats": {
+            "oneContainer": one_count,
+            "twoContainers": two_count,
+            "unlabeled": max(0, total_images - one_count - two_count),
         },
         "entries": entries,
     }
@@ -1549,21 +2023,29 @@ def dataset_explorer_index() -> dict[str, Any]:
 
 
 @app.get("/api/dataset/explorer/detection")
-def dataset_explorer_detection(page: int = 1, pageSize: int = 50, search: str = "", annotation: str = "all", nameDirection: str = "all"):
+def dataset_explorer_detection(page: int = 1, pageSize: int = 50, search: str = "", annotation: str = "all", nameDirection: str = "all", containerCount: str = "all"):
     page, page_size = dataset_explorer_page(page, pageSize)
     if annotation not in {"all", "annotated", "unannotated"}:
         raise HTTPException(400, "Invalid annotation filter")
     if nameDirection not in {"all", "left", "right", "top"}:
         raise HTTPException(400, "Invalid filename direction filter")
+    if containerCount not in {"all", "1", "2", "unlabeled"}:
+        raise HTTPException(400, "Invalid container count filter")
     index = dataset_explorer_index()
     query = search.casefold().strip()
     entries = index["entries"]
-    if query or nameDirection != "all" or annotation != "all":
+    if query or nameDirection != "all" or annotation != "all" or containerCount != "all":
         matched = [
             entry for entry in entries
             if (not query or query in entry[2])
             and (nameDirection == "all" or nameDirection in entry[2])
             and (annotation == "all" or entry[3] == annotation)
+            and (
+                containerCount == "all"
+                or (containerCount == "1" and entry[7] == 1)
+                or (containerCount == "2" and entry[7] == 2)
+                or (containerCount == "unlabeled" and entry[7] is None)
+            )
         ]
     else:
         matched = entries
@@ -1577,10 +2059,119 @@ def dataset_explorer_detection(page: int = 1, pageSize: int = 50, search: str = 
             "boxCount": entry[4],
             "boxes": entry[5],
             "annotationError": entry[6],
+            "containerCount": entry[7],
         }
         for entry in matched[start:start + page_size]
     ]
-    return {"page": page, "pageSize": page_size, "total": total, "stats": index["stats"], "items": items}
+    return {"page": page, "pageSize": page_size, "total": total, "stats": index["stats"], "countStats": index["countStats"], "items": items}
+
+
+class ModelExplorerAddRequest(BaseModel):
+    relativePath: str
+    name: str
+    modelType: str = Field(pattern=r"^(Container Detection|Casting Hole Detection)$")
+    architecture: str = ""
+
+
+class ModelExplorerSelectRequest(BaseModel):
+    modelId: str
+
+
+@app.get("/api/model-explorer")
+def get_model_explorer():
+    return model_explorer_snapshot()
+
+
+@app.post("/api/model-explorer/models")
+def add_model_explorer_entry(request: ModelExplorerAddRequest):
+    if OBSERVABILITY_ONLY:
+        raise HTTPException(403, "This observability instance is read-only.")
+    rel = request.relativePath.strip().lstrip("/")
+    if not rel or not rel.lower().endswith(".pt"):
+        raise HTTPException(400, "Select a valid .pt checkpoint file")
+    candidate = (RUNS_DIR / rel).resolve()
+    if not candidate.is_relative_to(RUNS_DIR) or not candidate.is_file():
+        raise HTTPException(404, "Selected .pt model file does not exist in server model directories")
+    display_name = request.name.strip()
+    if not display_name:
+        raise HTTPException(400, "Provide a display name for the model")
+
+    with _model_explorer_lock:
+        state = load_model_explorer_registry(seed_if_missing=True)
+        norm_rel = candidate.relative_to(RUNS_DIR).as_posix()
+        if any(str(m.get("relativePath", "")).strip() == norm_rel for m in state["models"]):
+            raise HTTPException(409, "This .pt file is already registered in Model Explorer")
+        discovered = {item["relativePath"]: item for item in discover_available_pt_files()}
+        disc_info = discovered.get(norm_rel) or {}
+        arch = request.architecture.strip() or str(disc_info.get("suggestedArchitecture") or "").strip()
+        if not arch:
+            raise HTTPException(400, "Specify the model architecture (could not be determined automatically)")
+        is_casting = request.modelType == "Casting Hole Detection"
+        dataset_source = "casting_holes" if is_casting else "container_detector"
+        new_entry = {
+            "id": uuid.uuid4().hex,
+            "name": display_name,
+            "modelType": request.modelType,
+            "architecture": arch,
+            "relativePath": norm_rel,
+            "imageSize": disc_info.get("imageSize") or training_config.task_defaults(dataset_source)["defaultImageSize"],
+            "addedAt": utc_now(),
+            "datasetSource": dataset_source,
+        }
+        state["models"].insert(0, new_entry)
+        state["removedPaths"] = [p for p in (state.get("removedPaths") or []) if p != norm_rel]
+        if is_casting and not state.get("activeCastingModelId"):
+            state["activeCastingModelId"] = new_entry["id"]
+        elif not is_casting and not state.get("activeDetectionModelId"):
+            state["activeDetectionModelId"] = new_entry["id"]
+        save_model_explorer_registry(state)
+
+    snapshot = model_explorer_snapshot()
+    created = next((m for m in snapshot["models"] if m["id"] == new_entry["id"]), new_entry)
+    return {"model": created, **snapshot}
+
+
+@app.post("/api/model-explorer/select")
+def select_model_explorer_entry(request: ModelExplorerSelectRequest):
+    if OBSERVABILITY_ONLY:
+        raise HTTPException(403, "This observability instance is read-only.")
+    model_id = request.modelId.strip()
+    with _model_explorer_lock:
+        state = load_model_explorer_registry(seed_if_missing=True)
+        entry = next((m for m in state["models"] if m.get("id") == model_id), None)
+        if not entry:
+            raise HTTPException(404, "Registered model not found")
+        rel = str(entry.get("relativePath", "")).strip()
+        candidate = (RUNS_DIR / rel).resolve() if rel else Path("/nonexistent")
+        if not candidate.is_relative_to(RUNS_DIR) or not candidate.is_file():
+            raise HTTPException(409, "Cannot activate a model whose .pt file is missing on disk")
+        if entry.get("modelType") == "Casting Hole Detection" or entry.get("datasetSource") == "casting_holes":
+            state["activeCastingModelId"] = model_id
+        else:
+            state["activeDetectionModelId"] = model_id
+        save_model_explorer_registry(state)
+    return model_explorer_snapshot()
+
+
+@app.delete("/api/model-explorer/models/{model_id}")
+def remove_model_explorer_entry(model_id: str):
+    if OBSERVABILITY_ONLY:
+        raise HTTPException(403, "This observability instance is read-only.")
+    with _model_explorer_lock:
+        state = load_model_explorer_registry(seed_if_missing=True)
+        entry = next((m for m in state["models"] if m.get("id") == model_id), None)
+        if not entry:
+            raise HTTPException(404, "Registered model not found")
+        if model_id in {state.get("activeDetectionModelId"), state.get("activeCastingModelId")}:
+            raise HTTPException(409, "This model is currently active. Select another model of the same type before removing it.")
+        removed_rel = str(entry.get("relativePath", "")).strip()
+        removed_paths = [str(p).strip() for p in (state.get("removedPaths") or []) if str(p).strip()]
+        if removed_rel and removed_rel not in removed_paths:
+            removed_paths.append(removed_rel)
+        state["removedPaths"] = removed_paths
+        state["models"] = [m for m in state["models"] if m.get("id") != model_id]
+        save_model_explorer_registry(state)
+    return model_explorer_snapshot()
 
 
 @app.get("/api/models")
@@ -1598,7 +2189,42 @@ def models():
         if version:
             row["datasetVersionId"]=version
             row["legacyDatasetVersion"]=str(version).startswith("legacy-")
-    return {"models": checkpoint_models(), "checkpoints": list_checkpoints(), "trainingRuns": detector_runs}
+    base_models = checkpoint_models()
+    explorer_state = load_model_explorer_registry(seed_if_missing=False)
+    active_det_id = explorer_state.get("activeDetectionModelId")
+    active_cast_id = explorer_state.get("activeCastingModelId")
+    seen_paths = {str(Path(m["path"]).resolve()) for m in base_models if m.get("path")}
+    for entry in explorer_state.get("models") or []:
+        rel = str(entry.get("relativePath", "")).strip()
+        candidate = (RUNS_DIR / rel).resolve() if rel else Path("/nonexistent")
+        if not candidate.is_relative_to(RUNS_DIR) or not candidate.is_file():
+            continue
+        is_casting = entry.get("modelType") == "Casting Hole Detection" or entry.get("datasetSource") == "casting_holes"
+        is_active = entry["id"] == (active_cast_id if is_casting else active_det_id)
+        resolved_str = str(candidate)
+        if resolved_str in seen_paths:
+            for bm in base_models:
+                if str(Path(bm["path"]).resolve()) == resolved_str:
+                    bm["explorerId"] = entry["id"]
+                    bm["active"] = is_active
+            continue
+        seen_paths.add(resolved_str)
+        base_models.append({
+            "id": entry["id"],
+            "explorerId": entry["id"],
+            "datasetSource": "casting_holes" if is_casting else "container_detector",
+            "name": entry["name"],
+            "path": resolved_str,
+            "createdAt": entry.get("addedAt"),
+            "active": is_active,
+        })
+    return {
+        "models": base_models,
+        "checkpoints": list_checkpoints(),
+        "trainingRuns": detector_runs,
+        "activeDetectionModelId": active_det_id,
+        "activeCastingModelId": active_cast_id,
+    }
 
 
 @app.get("/api/datasets/versions")
@@ -1647,122 +2273,99 @@ def download_checkpoint(checkpoint_id: str):
     return FileResponse(path, filename=Path(filename).name, media_type="application/octet-stream")
 
 
-def prepare_onnx_input(bgr: Any, input_shape: list[Any] | tuple[Any, ...], fallback_size: int = 1280):
-    import cv2
-    import numpy as np
-
-    h, w = bgr.shape[:2]
-    fixed_hw = (
-        len(input_shape) == 4
-        and isinstance(input_shape[2], int)
-        and isinstance(input_shape[3], int)
-        and input_shape[2] > 0
-        and input_shape[3] > 0
-    )
-    if fixed_hw:
-        in_h, in_w = int(input_shape[2]), int(input_shape[3])
-        scale = min(in_w / w, in_h / h)
-        nw = max(1, min(in_w, int(round(w * scale))))
-        nh = max(1, min(in_h, int(round(h * scale))))
-        canvas = np.full((in_h, in_w, 3), 114, dtype=np.uint8)
-    else:
-        target_size = int(fallback_size or 1280)
-        scale = target_size / max(h, w)
-        nw = max(1, int(round(w * scale)))
-        nh = max(1, int(round(h * scale)))
-        nw32 = (nw + 31) // 32 * 32
-        nh32 = (nh + 31) // 32 * 32
-        canvas = np.full((nh32, nw32, 3), 114, dtype=np.uint8)
-
-    resized = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_LINEAR)
-    canvas[:nh, :nw] = resized
-    rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-    return np.ascontiguousarray(rgb.transpose(2, 0, 1)[None]), scale
-
-
-def decode_onnx_output(raw_output: Any, scale: float, width: int, height: int,
-                       confidence: float, max_det: int = 10):
-    import numpy as np
-
-    arr = np.asarray(raw_output)
-    if arr.ndim == 3 and arr.shape[2] == 6:
-        rows = arr[0]
-        if rows.size == 0:
-            return np.zeros((0, 5), dtype=np.float32)
-        valid = np.isfinite(rows[:, :5]).all(axis=1) & (rows[:, 4] >= confidence)
-        rows = rows[valid]
-        if len(rows) == 0:
-            return np.zeros((0, 5), dtype=np.float32)
-        inv_scale = 1.0 / scale if scale > 0 else 1.0
-        boxes = rows[:, :4].astype(np.float32) * inv_scale
-        boxes[:, [0, 2]] = np.clip(boxes[:, [0, 2]], 0, max(0, width - 1))
-        boxes[:, [1, 3]] = np.clip(boxes[:, [1, 3]], 0, max(0, height - 1))
-        scores = rows[:, 4].astype(np.float32)
-        keep = (boxes[:, 2] > boxes[:, 0]) & (boxes[:, 3] > boxes[:, 1])
-        if not np.any(keep):
-            return np.zeros((0, 5), dtype=np.float32)
-        detections = np.column_stack([boxes[keep], scores[keep]])
-        return detections[np.argsort(-detections[:, 4])][:max_det]
-
-    from sliding_inference_final import decode
-
-    detections = decode(arr, scale, width, height, confidence)
-    if len(detections) == 0:
-        return detections
-    return detections[np.argsort(-detections[:, 4])][:max_det]
-
-
 @app.get("/api/inference/status")
 def inference_status():
     models = list_onnx_models()
     try:
         import cv2  # noqa: F401
         import numpy  # noqa: F401
-        import onnxruntime  # noqa: F401
+        import onnxruntime as ort  # noqa: F401
         from sliding_inference_final import decode  # noqa: F401
         runtime_available = True
+        runtime_label = "ONNX Runtime GPU" if (os.getenv("INFERENCE_DEVICE", "auto").strip().lower() != "cpu" and "CUDAExecutionProvider" in ort.get_available_providers()) else "ONNX Runtime CPU"
     except ImportError:
         runtime_available = False
+        runtime_label = "ONNX Runtime CPU"
     return {
         "available": bool(models) and runtime_available,
         "model": models[0]["name"] if models else None,
         "defaultModelId": models[0]["id"] if models else None,
         "models": [{k: v for k, v in m.items() if k != "path"} for m in models],
-        "runtime": "ONNX Runtime CPU",
+        "runtime": runtime_label,
     }
 
 
-def run_onnx_on_bgr(bgr: Any, session: Any, descriptor: dict[str, Any],
-                    confidence: float, max_det: int,
-                    offset: tuple[int, int] = (0, 0),
-                    class_name: str = "container") -> list[dict[str, Any]]:
-    input_meta = session.get_inputs()[0]
-    tensor, scale = prepare_onnx_input(
-        bgr,
-        getattr(input_meta, "shape", ()),
-        int(descriptor.get("imageSize") or 1280),
-    )
-    raw_output = session.run(None, {input_meta.name: tensor})[0]
-    crop_h, crop_w = bgr.shape[:2]
-    detections = decode_onnx_output(raw_output, scale, crop_w, crop_h, confidence, max_det)
-    ox, oy = offset
-    return [
-        {
-            "x1": float(box[0]) + ox,
-            "y1": float(box[1]) + oy,
-            "x2": float(box[2]) + ox,
-            "y2": float(box[3]) + oy,
-            "confidence": float(box[4]),
-            "className": class_name,
+def predict_container_count(container_boxes: list[dict[str, Any]],
+                            casting_holes: dict[str, Any] | None = None) -> dict[str, Any]:
+    if not container_boxes:
+        return {
+            "predictedCount": 0,
+            "label": "No container",
+            "confidence": 0.0,
+            "probabilities": {"1_container": 0.0, "2_containers": 0.0},
+            "castingHolesDetected": False,
+            "castingHoleCount": 0,
+            "basis": "No container detected in the image.",
         }
-        for box in detections
-    ]
+
+    hole_boxes = (casting_holes or {}).get("boxes") or []
+    hole_count = len(hole_boxes)
+    if hole_count >= 2:
+        max_conf = max(float(h.get("confidence", 0.5)) for h in hole_boxes)
+        p_two = min(0.98, round(0.78 + 0.20 * max_conf, 4))
+        p_one = round(1.0 - p_two, 4)
+        return {
+            "predictedCount": 2,
+            "label": "2 containers",
+            "confidence": p_two,
+            "probabilities": {"1_container": p_one, "2_containers": p_two},
+            "castingHolesDetected": True,
+            "castingHoleCount": hole_count,
+            "basis": f"{hole_count} casting-hole boxes detected (max {max_conf * 100:.0f}% conf) — higher chance of 2 containers.",
+        }
+
+    if len(container_boxes) >= 2:
+        mean_conf = sum(float(b.get("confidence", 0.5)) for b in container_boxes) / len(container_boxes)
+        p_two = min(0.96, round(max(0.75, mean_conf), 4))
+        p_one = round(1.0 - p_two, 4)
+        return {
+            "predictedCount": 2,
+            "label": "2 containers",
+            "confidence": p_two,
+            "probabilities": {"1_container": p_one, "2_containers": p_two},
+            "castingHolesDetected": hole_count > 0,
+            "castingHoleCount": hole_count,
+            "basis": f"{len(container_boxes)} container bounding boxes detected.",
+        }
+
+    cont_conf = float(container_boxes[0].get("confidence", 0.8))
+    p_one = min(0.98, round(max(0.70 if hole_count == 1 else (0.80 if casting_holes is not None else 0.72), cont_conf), 4))
+    p_two = round(1.0 - p_one, 4)
+    basis = (
+        "Only 1 casting-hole box detected (2 required for 2 containers) — predicted 1 container."
+        if hole_count == 1
+        else (
+            "No casting holes detected — predicted 1 container."
+            if casting_holes is not None
+            else "1 container detected (enable casting-hole detector to check for 2 containers)."
+        )
+    )
+    return {
+        "predictedCount": 1,
+        "label": "1 container",
+        "confidence": p_one,
+        "probabilities": {"1_container": p_one, "2_containers": p_two},
+        "castingHolesDetected": hole_count > 0,
+        "castingHoleCount": hole_count,
+        "basis": basis,
+    }
 
 
 @app.post("/api/inference")
 async def run_onnx_inference(file: UploadFile = File(...), modelId: str | None = None,
                              castingModelId: str | None = None, confidence: float = 0.25,
-                             max_det: int = 10, cropPadding: float = 0.04):
+                             max_det: int = 10, cropPadding: float = 0.04,
+                             imageSize: int | None = None, castingImageSize: int | None = None):
     started = time.perf_counter()
     suffix = Path(file.filename or "image.jpg").suffix.lower()
     if suffix not in SUPPORTED:
@@ -1773,6 +2376,10 @@ async def run_onnx_inference(file: UploadFile = File(...), modelId: str | None =
         raise HTTPException(400, "max_det must be 1–100")
     if not 0 <= cropPadding <= 0.25:
         raise HTTPException(400, "cropPadding must be between 0 and 0.25")
+    if imageSize is not None and not 320 <= imageSize <= 1280:
+        raise HTTPException(400, "imageSize must be between 320 and 1280")
+    if castingImageSize is not None and not 320 <= castingImageSize <= 1280:
+        raise HTTPException(400, "castingImageSize must be between 320 and 1280")
     contents = await file.read(20 * 1024 * 1024 + 1)
     if not contents or len(contents) > 20 * 1024 * 1024:
         raise HTTPException(413, "Image is empty or larger than 20 MB")
@@ -1790,9 +2397,22 @@ async def run_onnx_inference(file: UploadFile = File(...), modelId: str | None =
         raise HTTPException(400, "Uploaded file is not a readable image") from error
 
     _, session, descriptor = load_inference_session(modelId)
-    casting_session, casting_descriptor = None, None
+    dataset_source = str(descriptor.get("datasetSource") or "container_detector")
+    container_imgsz = resolve_stage_image_size(
+        dataset_source,
+        override_size=imageSize,
+        model_image_size=descriptor.get("imageSize"),
+        dynamic=bool(descriptor.get("dynamic")),
+    )
+    casting_session, casting_descriptor, casting_imgsz = None, None, None
     if castingModelId:
         _, casting_session, casting_descriptor = load_inference_session(castingModelId)
+        casting_imgsz = resolve_stage_image_size(
+            "casting_holes",
+            override_size=castingImageSize,
+            model_image_size=casting_descriptor.get("imageSize"),
+            dynamic=bool(casting_descriptor.get("dynamic")),
+        )
 
     inference_started = time.perf_counter()
     try:
@@ -1800,23 +2420,21 @@ async def run_onnx_inference(file: UploadFile = File(...), modelId: str | None =
 
         bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
         height, width = bgr.shape[:2]
-        dataset_source = descriptor.get("datasetSource", "container_detector")
         class_name = "casting_hole" if dataset_source == "casting_holes" else "container"
-        boxes = run_onnx_on_bgr(bgr, session, descriptor, confidence, max_det, class_name=class_name)
+        boxes = run_onnx_on_bgr(
+            bgr, session, descriptor, confidence, max_det,
+            class_name=class_name, target_size=container_imgsz,
+        )
 
         casting_payload = None
         if casting_session is not None and casting_descriptor is not None:
-            # Casting holes are detected only inside crops of detected containers.
+            # Crop containers from the original-resolution BGR image, never from the resized 640px input.
             casting_boxes: list[dict[str, Any]] = []
             for index, box in enumerate(boxes):
-                pad_x = (box["x2"] - box["x1"]) * cropPadding
-                pad_y = (box["y2"] - box["y1"]) * cropPadding
-                cx1 = max(0, math.floor(box["x1"] - pad_x))
-                cy1 = max(0, math.floor(box["y1"] - pad_y))
-                cx2 = min(width, math.ceil(box["x2"] + pad_x))
-                cy2 = min(height, math.ceil(box["y2"] + pad_y))
-                if cx2 <= cx1 or cy2 <= cy1:
+                crop_rect = crop_container_region(width, height, box, cropPadding)
+                if crop_rect is None:
                     continue
+                cx1, cy1, cx2, cy2 = crop_rect
                 found = run_onnx_on_bgr(
                     bgr[cy1:cy2, cx1:cx2],
                     casting_session,
@@ -1825,6 +2443,7 @@ async def run_onnx_inference(file: UploadFile = File(...), modelId: str | None =
                     max_det,
                     offset=(cx1, cy1),
                     class_name="casting_hole",
+                    target_size=casting_imgsz,
                 )
                 for hole in found:
                     hole["containerIndex"] = index + 1
@@ -1834,6 +2453,7 @@ async def run_onnx_inference(file: UploadFile = File(...), modelId: str | None =
                 "count": len(casting_boxes),
                 "model": casting_descriptor["name"],
                 "modelId": casting_descriptor["id"],
+                "imageSize": casting_imgsz,
                 "detected": bool(casting_boxes),
                 "containersProcessed": len(boxes),
             }
@@ -1844,153 +2464,14 @@ async def run_onnx_inference(file: UploadFile = File(...), modelId: str | None =
         "width": width, "height": height, "boxes": boxes, "count": len(boxes),
         "containerDetected": bool(boxes), "model": descriptor["name"],
         "modelId": descriptor["id"], "datasetSource": dataset_source,
-        "runtime": "ONNX Runtime CPU", "inferenceElapsedMs": round(runtime_ms, 1),
+        "imageSize": container_imgsz,
+        "runtime": "ONNX Runtime GPU" if "CUDAExecutionProvider" in session.get_providers() else "ONNX Runtime CPU",
+        "inferenceElapsedMs": round(runtime_ms, 1),
         "totalElapsedMs": round((time.perf_counter() - started) * 1000, 1),
     }
     if casting_payload is not None:
         response["castingHoles"] = casting_payload
-    return response
-
-
-@app.post("/api/detect")
-async def detect(file: UploadFile = File(...), modelId: str | None = None, castingModelId: str | None = None, confidence: float = 0.25, ocrEnabled: bool = False, ocrWholeImage: bool = False, ocrLanguage: str = "en", ocrModel: str = "PP-OCRv4", ocrConfidence: float = 0.25, ocrMode: str = "roi", roiPositions: str = "0,50,100", roiWidth: float = 15, roiHeight: float = 75, roiPadding: float = 2, cropPadding: float = 0.04, ocrRotations: str = "0,90,180,270", ocrMaxAttempts: int = 8, ocrFullFallback: bool = True, ocrContrast: bool = False, ocrGrayscale: bool = False, ocrSharpen: bool = False, ocrUpscale: float = 1, ocrGroundTruth: str = ""):
-    inference_started = time.perf_counter()
-    suffix = Path(file.filename or "image.jpg").suffix.lower()
-    if suffix not in SUPPORTED:
-        raise HTTPException(400, "Upload a JPG, PNG, WebP, BMP or TIFF image")
-    if not 0.01 <= confidence <= 0.99:
-        raise HTTPException(400, "Confidence must be between 0.01 and 0.99")
-    if not 0.01 <= ocrConfidence <= 0.99:
-        raise HTTPException(400, "OCR confidence must be between 0.01 and 0.99")
-    if ocrLanguage != "en":
-        raise HTTPException(400, "OCR language must be en")
-    if ocrModel not in {"PP-OCRv3", "PP-OCRv4"}:
-        raise HTTPException(400, "Unsupported PaddleOCR model selection")
-    if ocrMode not in {"full", "container", "roi"}:
-        raise HTTPException(400, "Unsupported OCR processing mode")
-    try:
-        roi_values=tuple(float(v.strip())/100 for v in roiPositions.split(",") if v.strip())
-        rotation_values=tuple(int(v) for v in ocrRotations.split(",") if v.strip())
-    except ValueError as error:
-        raise HTTPException(400, "ROI percentages and rotations must be comma-separated numbers") from error
-    if len(roi_values)!=3 or any(not 0 <= v <= 1 for v in roi_values) or not rotation_values or any(v not in {0,90,180,270} for v in rotation_values):
-        raise HTTPException(400, "Provide exactly three ROI center positions from 0 to 100 and valid rotations")
-    if not 5 <= roiWidth <= 75 or not 10 <= roiHeight <= 100 or not 0 <= roiPadding <= 20 or not 0 <= cropPadding <= 0.25 or not 3 <= ocrMaxAttempts <= 32 or not 1 <= ocrUpscale <= 3:
-        raise HTTPException(400, "Invalid OCR padding, attempt limit, or upscale factor")
-    contents = await file.read(20 * 1024 * 1024 + 1)
-    if not contents or len(contents) > 20 * 1024 * 1024:
-        raise HTTPException(413, "Image is empty or larger than 20 MB")
-    try:
-        from PIL import Image, ImageOps
-        import io
-        with Image.open(io.BytesIO(contents)) as image:
-            # Work in the same orientation browsers use when displaying photos.
-            # Keep this normalized payload for detection and every later crop.
-            normalized = ImageOps.exif_transpose(image).convert("RGB")
-            width, height = normalized.size
-        normalized_buffer = io.BytesIO()
-        normalized.save(normalized_buffer, format="PNG")
-        inference_contents = normalized_buffer.getvalue()
-    except Exception as error:
-        raise HTTPException(400, "Uploaded file is not a readable image") from error
-    def run_detector(dataset_source: str, model_id: str | None, class_name: str, image_bytes: bytes | None = None, offset: tuple[float, float] = (0, 0)):
-        path, detector = selected_model(model_id, dataset_source)
-        with tempfile.NamedTemporaryFile(suffix=".png") as temporary:
-            temporary.write(image_bytes or inference_contents)
-            temporary.flush()
-            try:
-                results = detector.predict(source=temporary.name, conf=confidence, device="cpu", verbose=False)
-            except Exception as error:
-                raise HTTPException(500, f"Detection failed: {str(error)[:500]}") from error
-        found = []
-        if results[0].boxes is not None:
-            for box in results[0].boxes:
-                x1, y1, x2, y2 = [float(value) for value in box.xyxy[0].tolist()]
-                found.append({"x1": x1 + offset[0], "y1": y1 + offset[1], "x2": x2 + offset[0], "y2": y2 + offset[1], "confidence": float(box.conf[0]), "className": class_name})
-        return path, found
-
-    checkpoint, boxes = run_detector("container_detector", modelId, "container")
-    response = {"width": width, "height": height, "boxes": boxes, "model": Path(checkpoint).name, "count": len(boxes), "containerDetected": bool(boxes)}
-    if castingModelId:
-        # Casting holes are detected only inside crops of detected containers.
-        casting_boxes, casting_path = [], None
-        for index, container_box in enumerate(boxes):
-            pad_x = (container_box["x2"] - container_box["x1"]) * cropPadding
-            pad_y = (container_box["y2"] - container_box["y1"]) * cropPadding
-            cx1 = max(0, math.floor(container_box["x1"] - pad_x)); cy1 = max(0, math.floor(container_box["y1"] - pad_y))
-            cx2 = min(width, math.ceil(container_box["x2"] + pad_x)); cy2 = min(height, math.ceil(container_box["y2"] + pad_y))
-            with Image.open(io.BytesIO(inference_contents)) as full_image:
-                crop_buffer = io.BytesIO()
-                full_image.crop((cx1, cy1, cx2, cy2)).save(crop_buffer, format="PNG")
-            casting_path, found = run_detector("casting_holes", None if castingModelId == "latest" else castingModelId, "casting_hole", crop_buffer.getvalue(), (cx1, cy1))
-            for hole in found:
-                hole["containerIndex"] = index + 1
-            casting_boxes.extend(found)
-        if casting_path is None:
-            casting_path, _ = selected_model(None if castingModelId == "latest" else castingModelId, "casting_holes")
-        response["castingHoles"] = {"boxes": casting_boxes, "count": len(casting_boxes), "model": Path(casting_path).name, "detected": bool(casting_boxes), "containersProcessed": len(boxes)}
-    # OCR is opt-in per request and runs after the existing detector. Keep failures
-    # local to the OCR result so detector output remains usable.
-    if ocrEnabled:
-        from io import BytesIO
-        from PIL import Image
-        from .container_number_validator import candidates as number_candidates
-        from .ocr_service import recognize, recognize_container
-
-        ocr_started = time.perf_counter()
-        container_results = []
-        try:
-            with Image.open(BytesIO(inference_contents)) as source_image:
-                source_image = source_image.convert("RGB")
-                whole_image = source_image.copy() if ocrWholeImage or ocrMode == "full" else None
-                for index, box in enumerate(boxes if ocrMode != "full" else []):
-                    x1 = max(0, min(math.floor(box["x1"]), source_image.width - 1))
-                    y1 = max(0, min(math.floor(box["y1"]), source_image.height - 1))
-                    x2 = max(x1 + 1, min(math.ceil(box["x2"]), source_image.width))
-                    y2 = max(y1 + 1, min(math.ceil(box["y2"]), source_image.height))
-                    crop = source_image.crop((x1, y1, x2, y2))
-                    if ocrMode == "roi":
-                        outcome = recognize_container(source_image, box, language=ocrLanguage, model_name=ocrModel,
-                            confidence=ocrConfidence, padding=0, roi_positions=roi_values,
-                            roi_width=roiWidth/100, roi_height=roiHeight/100, roi_padding=roiPadding/100,
-                            rotations=rotation_values, max_attempts=ocrMaxAttempts,
-                            full_fallback=ocrFullFallback, preprocessing={"contrast":ocrContrast,"grayscale":ocrGrayscale,"sharpen":ocrSharpen,"upscale":ocrUpscale})
-                        container_results.append({"containerIndex":index+1,"containerBox":box,**outcome})
-                        continue
-                    result = recognize(crop, language=ocrLanguage, model_name=ocrModel)
-                    raw_text = " ".join(region["text"] for region in result["regions"])
-                    regions = [region for region in result["regions"] if region["confidence"] >= ocrConfidence]
-                    accepted_text = " ".join(region["text"] for region in regions)
-                    container_results.append({"containerIndex": index + 1, "containerBox": box,
-                        "cropRect": {"x1": x1, "y1": y1, "x2": x2, "y2": y2},
-                        "regions": regions, "rawText": raw_text, "recognizedText": accepted_text,
-                        "candidates": number_candidates(accepted_text), "elapsedMs": result["elapsedMs"],
-                        "error": result.get("error")})
-            response["ocr"] = {"enabled": True, "mode":ocrMode,"language": ocrLanguage, "model": ocrModel,
-                "confidenceThreshold": ocrConfidence, "containers": container_results,
-                "elapsedMs": round((time.perf_counter() - ocr_started) * 1000, 1)}
-            if ocrWholeImage or ocrMode == "full":
-                whole = recognize(whole_image, language=ocrLanguage, model_name=ocrModel)
-                whole_raw_text = " ".join(region["text"] for region in whole["regions"])
-                whole_regions = [region for region in whole["regions"] if region["confidence"] >= ocrConfidence]
-                whole_text = " ".join(region["text"] for region in whole_regions)
-                response["ocr"]["wholeImage"] = {"regions": whole_regions, "rawText": whole_raw_text, "recognizedText": whole_text,
-                    "candidates": number_candidates(whole_text), "elapsedMs": whole["elapsedMs"],
-                    "error": whole.get("error")}
-                response["ocr"]["elapsedMs"] = round((time.perf_counter() - ocr_started) * 1000, 1)
-            # Side-by-side count metrics; exact match is computed only when the
-            # operator supplies a manually verified ground-truth number.
-            roi_regions=sum(len(item.get("regions",[])) for item in container_results)
-            roi_numbers=sum(len(item.get("candidates",[])) for item in container_results)
-            response["ocr"]["comparison"]={"relativeRoi":{"containersProcessed":len(container_results),"textRegionsDetected":roi_regions,"numbersRecognized":roi_numbers,"failedRecognitions":sum(not item.get("candidates") for item in container_results),"averageProcessingMs":round(sum(item.get("elapsedMs",0) for item in container_results)/max(1,len(container_results)),1)},"existing":{"containersProcessed":len(boxes) if ocrWholeImage or ocrMode == "full" else 0,"textRegionsDetected":len(response["ocr"].get("wholeImage",{}).get("regions",[])),"numbersRecognized":len(response["ocr"].get("wholeImage",{}).get("candidates",[])),"failedRecognitions":int(not bool(response["ocr"].get("wholeImage",{}).get("candidates"))) if ocrWholeImage or ocrMode == "full" else 0,"averageProcessingMs":response["ocr"].get("wholeImage",{}).get("elapsedMs")},"groundTruth":ocrGroundTruth.strip().upper() or None}
-            truth=ocrGroundTruth.strip().upper()
-            if truth:
-                response["ocr"]["comparison"]["relativeRoi"]["exactMatch"]=any(c.get("candidate")==truth for item in container_results for c in item.get("candidates",[]))
-                response["ocr"]["comparison"]["existing"]["exactMatch"]=any(c.get("candidate")==truth for c in response["ocr"].get("wholeImage",{}).get("candidates",[])) if ocrWholeImage or ocrMode == "full" else None
-        except Exception as error:
-            response["ocr"] = {"enabled": True, "error": str(error)[:500],
-                "containers": container_results, "elapsedMs": round((time.perf_counter() - ocr_started) * 1000, 1)}
-    response["inferenceElapsedMs"] = round((time.perf_counter() - inference_started) * 1000, 1)
+    response["containerCountPrediction"] = predict_container_count(boxes, response.get("castingHoles"))
     return response
 
 
@@ -2000,21 +2481,37 @@ def start_training(request: TrainRequest):
         raise HTTPException(403, "This observability instance is read-only.")
     if request.initMode == "base" and request.checkpointId:
         raise HTTPException(400, "Select Fine-tune or Resume to use a checkpoint")
+    fields_set = getattr(request, "_explicit_fields", getattr(request, "model_fields_set", set()))
     if request.initMode in {"finetune", "resume"}:
         if not request.checkpointId:
             raise HTTPException(400, "Choose a saved or uploaded .pt checkpoint first")
         _, checkpoint = resolve_checkpoint(request.checkpointId)
         if request.initMode == "resume" and not checkpoint.get("resumeAllowed"):
             raise HTTPException(400, "This checkpoint cannot resume training. Choose Fine-tune to start a new run from its weights.")
+        if request.initMode == "resume" and checkpoint.get("jobId"):
+            parent_job = read_job(str(checkpoint["jobId"]))
+            parent_source = training_config.normalize_dataset_source(
+                parent_job.get("datasetSource") or (parent_job.get("request") or {}).get("datasetSource")
+            )
+            if parent_source != request.datasetSource:
+                raise HTTPException(400, f"Cannot resume a {parent_source} run under {request.datasetSource}.")
+            if "imageSize" not in fields_set:
+                request.imageSize = training_config.resolve_training_image_size(parent_job, parent_source)
+            if "batch" not in fields_set and parent_job.get("batch"):
+                request.batch = int(parent_job["batch"])
+            if "baseModel" not in fields_set and parent_job.get("baseModel"):
+                request.baseModel = str(parent_job["baseModel"])
+    task_meta = training_config.task_defaults(request.datasetSource)
     job_id = uuid.uuid4().hex
     request_data = request.model_dump() if hasattr(request, "model_dump") else request.dict()
-    job = {"id": job_id, "modelType": "yolo", "status": "queued", "createdAt": utc_now(),
+    job = {"id": job_id, "modelType": "yolo", "taskType": task_meta["taskType"],
+           "classNames": task_meta["classNames"], "status": "queued", "createdAt": utc_now(),
            "updatedAt": utc_now(), "epoch": 0, "totalEpochs": request.epochs,
            "epochs": request.epochs, "imageSize": request.imageSize, "batch": request.batch,
            "baseModel": request.baseModel, "initMode": request.initMode,
            "datasetSource": request.datasetSource,
            "checkpointId": request.checkpointId, "request": request_data,
-           "message": "Training queued for the independent worker."}
+           "message": f"Training queued ({task_meta['label']}, {request.imageSize}px, batch {request.batch})."}
     try:
         job_queue.create_job(RUNS_DIR, "yolo", job)
     except FileExistsError as error:
@@ -2023,7 +2520,7 @@ def start_training(request: TrainRequest):
 
 
 class ExportRequest(BaseModel):
-    imageSize: int = Field(default=640, ge=320, le=1280)
+    imageSize: int | None = Field(default=None, ge=320, le=1280)
     dynamic: bool = False
     opset: int = Field(default=17, ge=12, le=23)
 
@@ -2032,6 +2529,7 @@ def export_worker(export_id: str, request: ExportRequest) -> None:
     global _active_export
     path = export_job_path(export_id)
     job = json.loads(path.read_text(encoding="utf-8"))
+    resolved_imgsz = int(request.imageSize or job.get("imageSize") or 640)
     try:
         job.update(status="running", message="Loading checkpoint and preparing ONNX export.", updatedAt=utc_now())
         save_export(job)
@@ -2044,17 +2542,22 @@ def export_worker(export_id: str, request: ExportRequest) -> None:
         import onnx
 
         model = YOLO(str(staged_checkpoint))
-        job.update(message=f"Exporting ONNX at {request.imageSize}px, opset {request.opset}.", updatedAt=utc_now())
+        job.update(message=f"Exporting ONNX at {resolved_imgsz}px ({'dynamic' if request.dynamic else 'fixed'}), opset {request.opset}.", updatedAt=utc_now())
         save_export(job)
-        output = model.export(format="onnx", imgsz=request.imageSize, dynamic=request.dynamic, opset=request.opset, simplify=False, device="cpu")
+        output = model.export(format="onnx", imgsz=resolved_imgsz, dynamic=request.dynamic, opset=request.opset, simplify=False, device="cpu")
         exported = Path(output).resolve()
         if not exported.is_file() or exported.stat().st_size == 0:
             raise RuntimeError("Exporter did not produce a nonempty ONNX file")
-        onnx.checker.check_model(onnx.load(str(exported)))
+        onnx_model = onnx.load(str(exported))
+        onnx.checker.check_model(onnx_model)
+        input_shape: list[Any] = []
+        if onnx_model.graph.input:
+            dims = onnx_model.graph.input[0].type.tensor_type.shape.dim
+            input_shape = [d.dim_param or int(d.dim_value) for d in dims]
         final_path = output_dir / "model.onnx"
         if exported != final_path:
             shutil.move(str(exported), final_path)
-        job.update(status="completed", message="ONNX graph exported and validated.", updatedAt=utc_now(), filename=final_path.name, size=final_path.stat().st_size)
+        job.update(status="completed", message="ONNX graph exported and validated.", updatedAt=utc_now(), filename=final_path.name, size=final_path.stat().st_size, imageSize=resolved_imgsz, inputShape=input_shape)
         save_export(job)
     except Exception as error:
         job.update(status="failed", message=str(error)[:1200], updatedAt=utc_now())
@@ -2072,18 +2575,23 @@ def start_onnx_export(checkpoint_id: str, request: ExportRequest):
     _, descriptor = resolve_checkpoint(checkpoint_id)
     dataset_source = "container_detector"
     checkpoint_name = descriptor.get("name") or descriptor.get("originalName") or checkpoint_id[:8]
+    trained_image_size = training_config.task_defaults(dataset_source)["defaultImageSize"]
     if descriptor.get("jobId"):
         try:
             source_job = read_job(descriptor["jobId"])
-            dataset_source = (
+            dataset_source = training_config.normalize_dataset_source(
                 source_job.get("datasetSource")
                 or (source_job.get("request") or {}).get("datasetSource")
                 or dataset_source
             )
+            trained_image_size = training_config.resolve_training_image_size(source_job, dataset_source)
             base_label = Path(str(source_job.get("baseModel", "yolo"))).stem.upper()
             checkpoint_name = f"{base_label} {descriptor.get('kind', 'best')}.pt · {descriptor['jobId'][:8]}"
         except HTTPException:
             pass
+    resolved_image_size = int(request.imageSize or trained_image_size)
+    if request.imageSize is None:
+        request = request.model_copy(update={"imageSize": resolved_image_size}) if hasattr(request, "model_copy") else ExportRequest(imageSize=resolved_image_size, dynamic=request.dynamic, opset=request.opset)
     try:
         import onnx  # noqa: F401
     except ImportError as error:
@@ -2094,7 +2602,8 @@ def start_onnx_export(checkpoint_id: str, request: ExportRequest):
         export_id = uuid.uuid4().hex
         job = {"id": export_id, "checkpointId": checkpoint_id, "checkpointName": checkpoint_name,
                "datasetSource": dataset_source, "status": "queued", "createdAt": utc_now(),
-               "updatedAt": utc_now(), "imageSize": request.imageSize, "dynamic": request.dynamic,
+               "updatedAt": utc_now(), "imageSize": resolved_image_size,
+               "trainedImageSize": trained_image_size, "dynamic": request.dynamic,
                "opset": request.opset, "message": "Export queued."}
         save_export(job)
         _active_export = export_id

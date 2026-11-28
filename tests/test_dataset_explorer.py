@@ -88,6 +88,38 @@ class DatasetExplorerTests(unittest.TestCase):
         with Image.open(thumb_resp.path) as thumb_img:
             self.assertLessEqual(max(thumb_img.size), 480)
 
+    def test_container_count_filter_uses_labeler_classification_counts(self):
+        self.image("images/one.jpg")
+        self.image("images/two.jpg")
+        self.image("images/unlabeled.jpg")
+
+        db = sqlite3.connect(main.LABELER_DB)
+        db.executescript("""
+            INSERT INTO text_annotations VALUES
+              ('verified', 'images/one.jpg.__container_box_1_0_0_1_1__', 'images/one.jpg', 1),
+              ('verified', 'images/two.jpg.__container_box_1_0_0_1_1__', 'images/two.jpg', 1);
+            INSERT INTO container_counts VALUES
+              ('verified', 'images/one.jpg.__container_box_1_0_0_1_1__', 1),
+              ('verified', 'images/two.jpg.__container_box_1_0_0_1_1__', 2);
+        """)
+        db.commit()
+        db.close()
+
+        all_res = main.dataset_explorer_detection()
+        self.assertEqual(all_res["countStats"], {"oneContainer": 1, "twoContainers": 1, "unlabeled": 1})
+
+        one_res = main.dataset_explorer_detection(containerCount="1")
+        self.assertEqual([i["filename"] for i in one_res["items"]], ["one.jpg"])
+        self.assertEqual(one_res["items"][0]["containerCount"], 1)
+
+        two_res = main.dataset_explorer_detection(containerCount="2")
+        self.assertEqual([i["filename"] for i in two_res["items"]], ["two.jpg"])
+        self.assertEqual(two_res["items"][0]["containerCount"], 2)
+
+        unlabeled_res = main.dataset_explorer_detection(containerCount="unlabeled")
+        self.assertEqual([i["filename"] for i in unlabeled_res["items"]], ["unlabeled.jpg"])
+        self.assertIsNone(unlabeled_res["items"][0]["containerCount"])
+
 
 if __name__ == "__main__":
     unittest.main()
