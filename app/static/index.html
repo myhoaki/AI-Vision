@@ -5,13 +5,13 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="text-scale" content="scale">
   <meta name="theme-color" content="#101914">
-  <title>AI-VIsion-demo · Container detection</title>
-  <link rel="stylesheet" href="/static/style.css?v=compact-175-v4">
+  <title>AI Vision · Container detection</title>
+  <link rel="stylesheet" href="/static/style.css?v=compact-175-v5">
 </head>
 <body>
   <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
   <header class="topbar">
-    <a class="brand" href="#inference" aria-label="AI Vision Demo home"><span class="brand-mark">AI</span><strong>AI-VIsion-demo</strong></a>
+    <a class="brand" href="#inference" aria-label="AI Vision home"><span class="brand-mark">AI</span><strong>AI Vision</strong></a>
     <nav class="tabs" aria-label="Workspace sections">
       <button type="button" class="tab active" data-view="inference" aria-current="page">Inference</button>
       <button type="button" class="tab" data-view="dataset">Dataset</button>
@@ -67,43 +67,57 @@
     </section>
 
     <section id="view-dataset" class="view" hidden>
-      <div class="card dataset-catalog-card">
-        <div class="catalog-head">
-          <details class="catalog-disclosure">
-            <summary><strong>Dataset catalog statistics</strong></summary>
-            <div id="datasetCatalogStats" class="catalog-stats" aria-live="polite"><p class="muted small">Loading shared dataset statistics…</p></div>
-          </details>
-          <button id="refreshDatasetCatalog" class="button ghost" type="button">Refresh</button>
+      <div class="section-heading compact dataset-heading">
+        <h2>Dataset</h2>
+        <div class="checkpoint-filters dataset-subtabs" role="tablist" focusgroup="tablist nomemory" aria-label="Dataset workspace">
+          <button type="button" id="dataset-tab-viewer" role="tab" class="filter-button active" data-dataset-tab="viewer" aria-selected="true" focusgroupstart>Viewer</button>
+          <button type="button" id="dataset-tab-labeler" role="tab" class="filter-button" data-dataset-tab="labeler" aria-selected="false">Labeler</button>
         </div>
       </div>
 
-      <div class="dataset-toolbar">
-        <label>Search filename<input id="datasetSearch" type="search" placeholder="Filter by filename"></label>
-        <label>Filter<select id="datasetFilter"><option value="all">All images</option></select></label>
-        <label>Name contains<select id="datasetNameDirection"><option value="all">Any direction</option><option value="left">Left</option><option value="right">Right</option><option value="top">Top</option></select></label>
-        <label>Container count<select id="datasetContainerCount"><option value="all">All counts</option><option value="1">1 container</option><option value="2">2 containers</option><option value="unlabeled">Unlabeled</option></select></label>
-        <div class="dataset-pagination">
-          <button id="datasetPrevious" type="button" class="button secondary">Prev</button>
-          <span id="datasetPageStatus" class="muted small"></span>
-          <button id="datasetNext" type="button" class="button secondary">Next</button>
+      <div id="datasetViewerPanel" role="tabpanel" aria-labelledby="dataset-tab-viewer">
+        <div class="card dataset-catalog-card">
+          <div class="catalog-head">
+            <details class="catalog-disclosure">
+              <summary><strong>Dataset catalog statistics</strong></summary>
+              <div id="datasetCatalogStats" class="catalog-stats" aria-live="polite"><p class="muted small">Loading shared dataset statistics…</p></div>
+            </details>
+            <button id="refreshDatasetCatalog" class="button ghost" type="button">Refresh</button>
+          </div>
         </div>
+
+        <div class="dataset-toolbar">
+          <label>Search filename<input id="datasetSearch" type="search" placeholder="Filter by filename"></label>
+          <label>Filter<select id="datasetFilter"><option value="all">All images</option></select></label>
+          <label>Name contains<select id="datasetNameDirection"><option value="all">Any direction</option><option value="left">Left</option><option value="right">Right</option><option value="top">Top</option></select></label>
+          <label>Container count<select id="datasetContainerCount"><option value="all">All counts</option><option value="1">1 container</option><option value="2">2 containers</option><option value="unlabeled">Unlabeled</option></select></label>
+          <div class="dataset-pagination">
+            <button id="datasetPrevious" type="button" class="button secondary">Prev</button>
+            <span id="datasetPageStatus" class="muted small"></span>
+            <button id="datasetNext" type="button" class="button secondary">Next</button>
+          </div>
+        </div>
+
+        <div class="dataset-summary" id="datasetSummary" aria-live="polite"></div>
+        <div id="datasetGrid" class="dataset-grid" aria-live="polite"></div>
+
+        <dialog id="datasetImageDialog" class="dataset-dialog" closedby="any" aria-labelledby="datasetDialogTitle">
+          <div class="dataset-dialog-head">
+            <div><strong id="datasetDialogTitle"></strong><span id="datasetDialogLabel" class="muted small"></span></div>
+            <button id="datasetDialogClose" class="button ghost" type="button">Close</button>
+          </div>
+          <div id="datasetDialogImageBox" class="dataset-dialog-image">
+            <img id="datasetDialogImage" alt="Selected dataset image">
+            <canvas id="datasetDialogOverlay"></canvas>
+          </div>
+          <p id="datasetDialogAnnotation" class="muted small"></p>
+          <button id="useDatasetImage" class="button secondary" type="button">Use in Inference</button>
+        </dialog>
       </div>
 
-      <div class="dataset-summary" id="datasetSummary" aria-live="polite"></div>
-      <div id="datasetGrid" class="dataset-grid" aria-live="polite"></div>
-
-      <dialog id="datasetImageDialog" class="dataset-dialog" closedby="any" aria-labelledby="datasetDialogTitle">
-        <div class="dataset-dialog-head">
-          <div><strong id="datasetDialogTitle"></strong><span id="datasetDialogLabel" class="muted small"></span></div>
-          <button id="datasetDialogClose" class="button ghost" type="button">Close</button>
-        </div>
-        <div id="datasetDialogImageBox" class="dataset-dialog-image">
-          <img id="datasetDialogImage" alt="Selected dataset image">
-          <canvas id="datasetDialogOverlay"></canvas>
-        </div>
-        <p id="datasetDialogAnnotation" class="muted small"></p>
-        <button id="useDatasetImage" class="button secondary" type="button">Use in Inference</button>
-      </dialog>
+      <div id="datasetLabelerPanel" class="labeler-panel" role="tabpanel" aria-labelledby="dataset-tab-labeler" hidden>
+        <iframe id="labelerFrame" class="labeler-iframe" title="Container Labeler"></iframe>
+      </div>
     </section>
 
     <section id="view-train" class="view" hidden>
@@ -306,6 +320,6 @@
   </main>
 
   <div id="toast" role="status" class="toast" hidden></div>
-  <script src="/static/app.js?v=compact-175-v17"></script>
+  <script src="/static/app.js?v=compact-175-v18"></script>
 </body>
 </html>

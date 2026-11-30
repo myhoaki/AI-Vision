@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="text-scale" content="scale">
+  <title>Container Labeler</title>
+  <link rel="stylesheet" href="/static/style.css?v=compact-175-v1">
+</head>
+<body>
+  <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+  <header>
+    <div class="brand">▣ <b>Container Labeler</b><small>manual review</small></div>
+    <div id="notice" class="notice" role="status" aria-live="polite">Loading the server dataset…</div>
+    <div class="controls">
+      <label class="task-picker">Task
+        <select id="taskSelector">
+          <option value="container">Container Detection</option>
+          <option value="text">Text Region Detection</option>
+          <option value="count">Container Count Classification</option>
+          <option value="casting">Casting Holes Labeling</option>
+          <option value="seal">Seal Labeling</option>
+        </select>
+      </label>
+      <label class="task-picker" for="filter">
+        <span class="visually-hidden">Filter status</span>
+        <select id="filter" aria-label="Filter images by status">
+          <option value="unreviewed">Unreviewed</option>
+          <option value="all">All images</option>
+          <option value="verified">Verified</option>
+          <option value="rejected">Rejected</option>
+        </select>
+      </label>
+      <button id="export" type="button" class="secondary" disabled>Export progress</button>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <section class="stage">
+      <div class="toolbar">
+        <span id="filename">No image selected</span>
+        <span id="resolution"></span>
+        <div class="tools" role="toolbar" aria-label="Canvas controls">
+          <button id="cropToggle" type="button" aria-pressed="false" title="Select a crop area">Crop</button>
+          <button id="undo" type="button" aria-label="Undo" title="Undo (Ctrl+Z)">↶</button>
+          <button id="redo" type="button" aria-label="Redo" title="Redo (Ctrl+Y)">↷</button>
+          <button id="minus" type="button" aria-label="Zoom out" title="Zoom out">−</button>
+          <button id="plus" type="button" aria-label="Zoom in" title="Zoom in">+</button>
+          <button id="fit" type="button" title="Fit to view (F)">Fit</button>
+          <button id="reset" type="button" title="Reset view">Reset</button>
+          <button id="del" type="button" title="Delete selected box (Del)">Delete</button>
+        </div>
+      </div>
+      <div id="canvasWrap">
+        <canvas id="canvas"></canvas>
+        <div id="loading" hidden>Loading image…</div>
+        <div id="empty">Load a dataset and select an image to start annotating.</div>
+      </div>
+      <div class="status">
+        <span id="position">0 / 0</span>
+        <span id="counts">0 unreviewed · 0 verified · 0 rejected</span>
+        <span id="boxCount">0 boxes</span>
+        <span id="imageStatus">—</span>
+      </div>
+    </section>
+
+    <aside>
+      <div class="aside-primary">
+        <h3 id="sideTitle">Review containers</h3>
+        <div id="containerActions" class="actions">
+          <button type="button" class="verify" id="verify">✓ Verify <kbd>V</kbd></button>
+          <button type="button" class="reject" id="reject">✕ Reject <kbd>R</kbd></button>
+        </div>
+        <label class="check" id="fastVerifyLabel"><input id="fastVerify" type="checkbox"> Fast verify</label>
+
+        <div id="countActions" class="text-actions" hidden>
+          <div class="actions">
+            <button type="button" class="secondary" id="countOne">1 Container</button>
+            <button type="button" class="secondary" id="countTwo">2 Containers</button>
+          </div>
+          <small id="countLabelStatus">Choose the visible container count. Your choice saves automatically.</small>
+          <button type="button" id="countExport" class="secondary full">Export labeled crops + CSV</button>
+        </div>
+
+        <div id="textActions" class="text-actions" hidden>
+          <div class="actions">
+            <button type="button" class="verify" id="verifyText">✓ Verify</button>
+            <button type="button" class="reject" id="rejectText">✕ Reject</button>
+          </div>
+          <div class="text-auto-row">
+            <select id="textAutoMode" aria-label="Text region camera view">
+              <option value="top">top</option>
+              <option value="left_right">left/right</option>
+            </select>
+            <button type="button" id="textAuto" class="secondary">Auto Label · 2 boxes</button>
+          </div>
+          <label class="check" id="textTwoContainersLabel"><input id="textTwoContainers" type="checkbox"> 2 containers</label>
+          <button type="button" id="textExportYolo" class="secondary full">Export verified YOLO</button>
+          <details class="sidebar-disclosure">
+            <summary>Labeling instructions</summary>
+            <p class="hint">Draw one box around each complete container number. Do not box individual characters. Changes save automatically as Unreviewed. Reject crops with no readable number.</p>
+          </details>
+        </div>
+
+        <button type="button" id="undoReject" class="secondary full" disabled>Undo last reject</button>
+
+        <div id="castingActions" class="casting-actions" hidden>
+          <small>2-container crops · draw or auto-place hole boxes.</small>
+          <button type="button" id="castingAuto" class="secondary full">Auto Label · 2 boxes</button>
+          <div class="actions casting-save-actions">
+            <button type="button" id="castingSave" class="verify">Save</button>
+            <button type="button" id="castingSkip" class="secondary">Skip</button>
+          </div>
+          <button type="button" id="castingExport" class="secondary full">Export YOLO labels + manifest (ZIP)</button>
+          <details class="sidebar-disclosure">
+            <summary>Auto-label &amp; zoom defaults</summary>
+            <div class="disclosure-body">
+              <label>Default box width (px)<input id="castingBoxWidth" type="number" min="1" value="250"></label>
+              <label>Default box height (px)<input id="castingBoxHeight" type="number" min="1" value="150"></label>
+              <label>Initial zoom (%)<input id="castingInitialZoom" type="number" min="50" max="500" step="10" value="150"></label>
+            </div>
+          </details>
+          <p id="castingState" class="casting-state">—</p>
+        </div>
+
+        <div id="sealActions" class="casting-actions" hidden>
+          <small>Draw bounding boxes around seals (class 0: seal).</small>
+          <div class="actions casting-save-actions">
+            <button type="button" id="sealSave" class="verify">Save</button>
+            <button type="button" id="sealSkip" class="secondary">Skip</button>
+          </div>
+          <button type="button" id="sealExport" class="secondary full">Export YOLO labels + manifest (ZIP)</button>
+          <p id="sealState" class="casting-state">—</p>
+        </div>
+      </div>
+
+      <div id="cropPanel" class="section" hidden>
+        <b>Crop selection</b>
+        <div id="cropSize" class="hint">Drag on the image to select a crop.</div>
+        <div class="cropActions">
+          <button type="button" id="applyCrop">Apply Crop</button>
+          <button type="button" id="cancelCrop">Cancel Crop</button>
+          <button type="button" id="resetCrop">Reset Crop</button>
+        </div>
+        <small>Crops are saved as a new image. The source image is never changed.</small>
+      </div>
+
+      <div class="section queue-section">
+        <div class="queue-header">
+          <b id="queueTitle">Queue</b>
+          <div class="nav">
+            <button type="button" id="prev">← Prev</button>
+            <button type="button" id="next">Next →</button>
+          </div>
+        </div>
+        <select id="queueList" class="queue-list" size="4" aria-label="Images in review queue"></select>
+        <details class="sidebar-disclosure">
+          <summary>Shortcuts &amp; guide</summary>
+          <p id="queueHelp" class="hint">Select an image above to jump to it. Crop mode: drag a crop selection, then move or resize it. Annotation mode: draw, select, move and resize boxes. Hold Space and drag to pan.</p>
+          <p id="shortcutHelp" class="hint">Shortcuts: V verify · R reject · ←/→ navigate · Del delete box · Ctrl+Z/Y undo/redo · F fit.</p>
+        </details>
+      </div>
+
+      <details id="datasetTools" class="section sidebar-disclosure">
+        <summary><b>Dataset &amp; class tools</b></summary>
+        <div id="classSection" class="disclosure-body">
+          <label>Class name <input id="className" value="container"></label>
+          <label>Class ID <input id="classId" type="number" min="0" value="0"></label>
+        </div>
+        <div class="nav" style="margin-top:8px">
+          <button type="button" id="validate">Validate labels</button>
+          <button type="button" id="exportYolo">Export YOLO</button>
+        </div>
+        <small id="exportHelp">Export copies verified files and labels into images/ and labels/ folders.</small>
+        <div id="rejectSection" class="disclosure-body" style="margin-top:10px">
+          <b>Rejected images</b>
+          <label class="check"><input id="permanent" type="checkbox"> Enable permanent deletion</label>
+          <small>Default rejection copies the image and label to <code>_rejected/</code>, then removes originals. Undo last reject restores them.</small>
+        </div>
+      </details>
+
+      <div id="support" class="support"></div>
+      <div id="progress" class="progress" hidden><i></i><span>Indexing folder…</span></div>
+    </aside>
+
+    <section id="countGrid" hidden aria-label="Container count labeling">
+      <div class="count-top-panel">
+        <div class="count-grid-toolbar">
+          <div class="count-heading">
+            <h2>Container Count Classification</h2>
+            <p id="countTotals">Loading count-label progress…</p>
+          </div>
+          <div class="count-pagination">
+            <label>Per page
+              <select id="countPageSize">
+                <option>25</option>
+                <option selected>50</option>
+                <option>100</option>
+              </select>
+            </label>
+            <button type="button" id="countPrevPage" class="secondary">← Prev</button>
+            <span id="countPageText">Page 1</span>
+            <button type="button" id="countNextPage" class="secondary">Next →</button>
+          </div>
+        </div>
+        <div class="count-bulk-toolbar">
+          <label><input type="checkbox" id="countSelectPage"> Select page</label>
+          <button type="button" id="countClearSelection" class="secondary">Clear</button>
+          <span id="countSelectionSummary">0 selected</span>
+          <button type="button" id="countBulkOne" class="secondary">Set 1 Container</button>
+          <button type="button" id="countBulkTwo" class="secondary">Set 2 Containers</button>
+        </div>
+      </div>
+      <div id="countCardGrid" class="count-card-grid"></div>
+    </section>
+
+    <dialog id="countImageDialog" closedby="any" aria-labelledby="countLargeCaption">
+      <button type="button" id="countImageClose" class="secondary">Close</button>
+      <img id="countLargeImage" alt="Enlarged container crop">
+      <p id="countLargeCaption"></p>
+    </dialog>
+  </main>
+
+  <script src="/static/crop_geometry.js"></script>
+  <script src="/static/text_region.js?v=review-states-1"></script>
+  <script src="/static/app.js?v=compact-175-v5"></script>
+</body>
+</html>

@@ -2096,3 +2096,31 @@ progress {
   font-size: 0.78rem;
   color: var(--muted);
 }
+
+.dataset-heading {
+  margin-bottom: 14px;
+}
+
+.dataset-subtabs {
+  gap: 8px;
+}
+
+.dataset-subtabs [role="tab"] {
+  border-radius: 10px 10px 0 0;
+  padding: 10px 16px;
+  font-size: 12px;
+}
+
+.labeler-panel {
+  width: 100%;
+}
+
+.labeler-iframe {
+  width: 100%;
+  height: calc(100vh - 150px);
+  min-height: 620px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #101418;
+  display: block;
+}

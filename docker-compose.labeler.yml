@@ -1,0 +1,16 @@
+services:
+  labeler:
+    build:
+      context: ./labeler
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "${BIND_ADDRESS:-0.0.0.0}:${LABELER_PORT:-8766}:8765"
+    environment:
+      DATA_DIR: /data
+      PORT: 8765
+      SERVER_DATASET_ROOT: /server-dataset/container_images_verified
+      SEAL_DATASET_ROOT: /server-dataset/seal_images
+    volumes:
+      - ./labeler/data:/data
+      - ./labeler/data/server_dataset:/server-dataset

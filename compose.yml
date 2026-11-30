@@ -1,4 +1,7 @@
-# Backward-compatible alias for the web-only deployment. Training runs in the
-# separate docker-compose.training.yml project and is never included here.
+# AI Vision compose stack. Training runs in docker-compose.training.yml.
+# Rebuild independently:
+#   docker compose up -d --build web
+#   docker compose up -d --build labeler
 include:
   - path: docker-compose.web.yml
+  - path: docker-compose.labeler.yml

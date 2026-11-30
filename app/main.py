@@ -56,7 +56,7 @@ _export_lock = threading.Lock()
 _active_export: str | None = None
 OBSERVABILITY_ONLY = os.getenv("OBSERVABILITY_ONLY", "0").lower() in {"1", "true", "yes"}
 LABELER_DB = Path(os.getenv("LABELER_DB", "/labeler-data/container-labeler.sqlite3"))
-app = FastAPI(title="AI Vision Demo", version="1.0.0")
+app = FastAPI(title="AI Vision", version="1.0.0")
 
 
 def inference_model_path() -> Path:
@@ -1763,7 +1763,12 @@ def train_worker(job_id: str, request: TrainRequest) -> None:
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "project": "AI-VIsion-demo", "readOnly": OBSERVABILITY_ONLY}
+    return {
+        "status": "ok",
+        "project": "AI Vision",
+        "readOnly": OBSERVABILITY_ONLY,
+        "labelerPort": int(os.getenv("LABELER_PORT", "8766")),
+    }
 
 
 @app.get("/api/worker/status")

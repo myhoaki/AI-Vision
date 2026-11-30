@@ -11,10 +11,11 @@ services:
       RUNS_DIR: /runs
       INFERENCE_MODEL_PATH: /inference/best.onnx
       PORT: 8768
+      LABELER_PORT: ${LABELER_PORT:-8766}
       PADDLEOCR_DET_MODEL_DIR: ${PADDLEOCR_DET_MODEL_DIR:-}
       PADDLEOCR_REC_MODEL_DIR: ${PADDLEOCR_REC_MODEL_DIR:-}
     volumes:
-      - ../container-labeler/data/server_dataset/container_images_verified:/dataset:ro
-      - ../container-labeler/data:/labeler-data:ro
+      - ./labeler/data/server_dataset/container_images_verified:/dataset:ro
+      - ./labeler/data:/labeler-data:ro
       - ./runs:/runs
       - ../Container-Inference:/inference:ro

@@ -11,6 +11,6 @@ services:
       LABELER_DB: /labeler-data/container-labeler.sqlite3
       WORKER_HEARTBEAT_SECONDS: 10
     volumes:
-      - ../container-labeler/data/server_dataset/container_images_verified:/dataset:ro
-      - ../container-labeler/data:/labeler-data:ro
+      - ./labeler/data/server_dataset/container_images_verified:/dataset:ro
+      - ./labeler/data:/labeler-data:ro
       - ./runs:/runs

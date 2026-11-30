@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Container Dataset Audit</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div><h1>Container Dataset Quality</h1><p>Static dataset validation, paged annotation review.</p></div>
+    <div class="actions">
+      <button id="runAudit">Run audit</button>
+      <button id="downloadJson" disabled>Download JSON</button>
+      <button id="downloadHtml" disabled>Download HTML</button>
+    </div>
+  </header>
+  <main>
+    <div id="status" class="status">Loading server dataset…</div>
+    <section class="card model-note"><h2>Optional detector probe</h2><p id="modelStatus">Checking for configured YOLO26n weights…</p><p class="muted">The official pretrained <code>yolo26n.pt</code> uses COCO classes and has no dedicated shipping-container category. Its outputs cannot certify container labels or provide container recall. A container-specific trained checkpoint is required for GT comparison.</p></section>
+    <section id="auditDashboard" hidden>
+      <div id="auditCards" class="cards"></div>
+      <section class="card"><h2>Audit findings</h2><div id="auditFindings"></div><div class="export-actions"><a id="jsonExport">JSON</a><a id="imageCsvExport">Image CSV</a><a id="boxCsvExport">Box CSV</a><a id="htmlExport">HTML report</a></div></section>
+    <section class="card review-card"><div class="review-header"><h2>Image review</h2><div><label>Filter <select id="reviewFilter"><option value="all">All images</option><option value="invalid">Invalid labels / unreadable</option><option value="missing">Missing labels</option><option value="empty">Empty annotations</option><option value="tiny">Tiny boxes</option><option value="large">Large boxes</option><option value="near">Near duplicate candidates</option><option value="leakage">Cross-split duplicate candidates</option><option value="lowres">Low resolution</option></select></label> <button id="prevPage">Previous</button> <span id="pageLabel"></span> <button id="nextPage">Next</button></div></div><div id="reviewGrid" class="review-grid"></div><dialog id="reviewDialog"><form method="dialog"><button class="close">Close</button></form><h2 id="detailTitle"></h2><p id="detailMeta"></p><div class="large-preview"><img id="detailImage" alt="Original dataset image"><canvas id="boxCanvas"></canvas></div><div id="detailWarnings"></div></dialog></section>
+    </section>
+    <div id="progressWrap" class="progress-wrap" hidden><progress id="progress" max="1" value="0"></progress><span id="progressText"></span></div>
+    <section id="results" hidden>
+      <div id="summaryCards" class="cards"></div>
+      <section id="verdict" class="verdict"></section>
+      <div class="grid">
+        <section class="card"><h2>Object size (% of image)</h2><div id="chartSize" class="chart"></div></section>
+        <section class="card"><h2>Box aspect ratio</h2><div id="chartAspect" class="chart"></div></section>
+        <section class="card"><h2>Image resolution</h2><div id="chartResolution" class="chart"></div></section>
+        <section class="card"><h2>Objects per image</h2><div id="chartObjects" class="chart"></div></section>
+      </div>
+      <div class="grid lower">
+        <section class="card"><h2>Annotation quality</h2><div id="quality"></div></section>
+        <section class="card"><h2>Measured coverage</h2><div id="coverage"></div></section>
+      </div>
+      <section class="card"><h2>Suspicious samples</h2><p class="muted">Advisory candidates. Open a sample to inspect it.</p><div id="samples"></div></section>
+    </section>
+  </main>
+  <dialog id="preview"><form method="dialog"><button class="close">Close</button></form><h2 id="previewTitle"></h2><img id="previewImage" alt="Dataset sample"><a id="openOriginal" target="_blank" rel="noopener">Open image file</a></dialog>
+  <script src="/static/dataset_audit.js"></script>
+    <script src="/static/quality.js?v=20261022-quality-7"></script>
+</body>
+</html>
