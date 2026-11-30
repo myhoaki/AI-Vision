@@ -21,10 +21,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, PrivateAttr, model_validator
+import requests
 from app import dataset_catalog
 from app import inference_pipeline
 from app import job_queue
@@ -56,6 +58,17 @@ _export_lock = threading.Lock()
 _active_export: str | None = None
 OBSERVABILITY_ONLY = os.getenv("OBSERVABILITY_ONLY", "0").lower() in {"1", "true", "yes"}
 LABELER_DB = Path(os.getenv("LABELER_DB", "/labeler-data/container-labeler.sqlite3"))
+LABELER_UPSTREAM = os.getenv("LABELER_UPSTREAM", "http://labeler:8765").rstrip("/")
+_HOP_BY_HOP_HEADERS = frozenset({
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+})
 app = FastAPI(title="AI Vision", version="1.0.0")
 
 
@@ -1767,7 +1780,7 @@ def health():
         "status": "ok",
         "project": "AI Vision",
         "readOnly": OBSERVABILITY_ONLY,
-        "labelerPort": int(os.getenv("LABELER_PORT", "8766")),
+        "labelerUrl": "/labeler/",
     }
 
 
@@ -2717,6 +2730,66 @@ def recover_jobs():
                     save_export(export)
             except (OSError, ValueError):
                 continue
+
+
+@app.get("/labeler")
+def labeler_redirect():
+    return RedirectResponse(url="/labeler/", status_code=307)
+
+
+@app.api_route("/labeler/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"])
+async def proxy_labeler(request: Request, path: str = ""):
+    target_url = f"{LABELER_UPSTREAM}/{path}"
+    if request.url.query:
+        target_url = f"{target_url}?{request.url.query}"
+
+    forward_headers = {
+        key: value
+        for key, value in request.headers.items()
+        if key.lower() not in _HOP_BY_HOP_HEADERS and key.lower() not in {"host", "content-length"}
+    }
+    body = await request.body()
+
+    try:
+        upstream_response = await run_in_threadpool(
+            lambda: requests.request(
+                method=request.method,
+                url=target_url,
+                headers=forward_headers,
+                data=body if body else None,
+                allow_redirects=False,
+                stream=True,
+                timeout=120,
+            )
+        )
+    except requests.RequestException as error:
+        raise HTTPException(502, "Labeler service is unavailable") from error
+
+    response_headers = {
+        key: value
+        for key, value in upstream_response.headers.items()
+        if key.lower() not in _HOP_BY_HOP_HEADERS and key.lower() not in {"content-encoding", "content-length"}
+    }
+    media_type = upstream_response.headers.get("content-type")
+
+    if request.method == "HEAD":
+        upstream_response.close()
+        return Response(status_code=upstream_response.status_code, headers=response_headers, media_type=media_type)
+
+    def stream_upstream():
+        try:
+            for chunk in upstream_response.iter_content(chunk_size=65536):
+                if chunk:
+                    yield chunk
+        finally:
+            upstream_response.close()
+
+    return StreamingResponse(
+        stream_upstream(),
+        status_code=upstream_response.status_code,
+        headers=response_headers,
+        media_type=media_type,
+    )
 
 
 @app.get("/")

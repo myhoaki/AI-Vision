@@ -4,8 +4,8 @@ services:
       context: ./labeler
       dockerfile: Dockerfile
     restart: unless-stopped
-    ports:
-      - "${BIND_ADDRESS:-0.0.0.0}:${LABELER_PORT:-8766}:8765"
+    expose:
+      - "8765"
     environment:
       DATA_DIR: /data
       PORT: 8765
