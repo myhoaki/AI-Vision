@@ -709,15 +709,21 @@ button {
 
 /* Dataset Explorer */
 .dataset-catalog-card {
-  margin: 0 0 0.625rem;
-  padding: 0.5rem 0.75rem;
+  margin: 0 0 0.45rem;
+  padding: 0.35rem 0.65rem;
+  flex-shrink: 0;
 }
 
 .catalog-head {
   display: flex;
-  align-items: start;
+  align-items: center;
   justify-content: space-between;
-  gap: 0.75rem;
+  gap: 0.6rem;
+}
+
+.dataset-catalog-card .button {
+  padding: 0.25rem 0.6rem;
+  font-size: 0.72rem;
 }
 
 .catalog-disclosure {
@@ -766,6 +772,9 @@ button {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0.5rem;
   margin-top: 0.5rem;
+  max-height: 180px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .catalog-stat {
@@ -824,22 +833,23 @@ button {
 .dataset-toolbar {
   display: flex;
   align-items: end;
-  gap: 0.5rem;
+  gap: 0.45rem;
   flex-wrap: wrap;
-  margin-bottom: 0.625rem;
+  flex-shrink: 0;
+  margin-bottom: 0.45rem;
 }
 
 .dataset-toolbar label {
   display: grid;
-  gap: 0.25rem;
+  gap: 0.2rem;
   color: var(--muted);
   font-size: 0.7rem;
-  min-width: 9.5rem;
+  min-width: 8rem;
 }
 
 .dataset-toolbar input,
 .dataset-toolbar select {
-  height: 2rem;
+  height: 1.85rem;
   background: #101914;
   border: 1px solid var(--line);
   color: var(--text);
@@ -858,38 +868,42 @@ button {
 
 .dataset-summary {
   display: flex;
-  gap: 0.5rem;
+  gap: 0.4rem;
   flex-wrap: wrap;
-  margin-bottom: 0.625rem;
+  flex-shrink: 0;
+  margin-bottom: 0.45rem;
 }
 
 .summary-item {
-  padding: 0.45rem 0.65rem;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.35rem;
+  padding: 0.25rem 0.55rem;
   border: 1px solid var(--line);
-  border-radius: 9px;
+  border-radius: 8px;
   background: var(--panel);
-  min-width: 7.5rem;
+  min-width: 0;
 }
 
 .summary-item strong,
 .summary-item span {
-  display: block;
+  display: inline;
 }
 
 .summary-item strong {
-  font: 600 0.95rem 'Space Grotesk', system-ui, sans-serif;
+  font: 600 0.85rem 'Space Grotesk', system-ui, sans-serif;
 }
 
 .summary-item span {
   font-size: 0.7rem;
   color: var(--muted);
-  margin-top: 0.15rem;
+  margin-top: 0;
 }
 
 .dataset-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
-  gap: 0.5rem;
+  grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));
+  gap: 0.45rem;
 }
 
 .dataset-item {
@@ -912,7 +926,7 @@ button {
 .dataset-item img {
   display: block;
   width: 100%;
-  height: 96px;
+  height: 86px;
   object-fit: cover;
   background: #0b100d;
 }
@@ -2098,7 +2112,8 @@ progress {
 }
 
 .dataset-heading {
-  margin-bottom: 14px;
+  margin-bottom: 0.5rem;
+  flex-shrink: 0;
 }
 
 .dataset-subtabs {
@@ -2107,7 +2122,7 @@ progress {
 
 .dataset-subtabs [role="tab"] {
   border-radius: 10px 10px 0 0;
-  padding: 10px 16px;
+  padding: 8px 14px;
   font-size: 12px;
 }
 
@@ -2117,10 +2132,61 @@ progress {
 
 .labeler-iframe {
   width: 100%;
-  height: calc(100vh - 150px);
-  min-height: 620px;
+  height: 100%;
+  flex: 1;
+  min-height: 0;
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: 10px;
   background: #101418;
   display: block;
+}
+
+@media (min-width: 768px) {
+  #view-dataset:not([hidden]) {
+    display: flex;
+    flex-direction: column;
+    height: calc(100vh - 76px);
+    height: calc(100dvh - 76px);
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  #datasetViewerPanel:not([hidden]) {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    gap: 0.45rem;
+    overflow: hidden;
+  }
+
+  #datasetViewerPanel .dataset-catalog-card,
+  #datasetViewerPanel .dataset-toolbar,
+  #datasetViewerPanel .dataset-summary {
+    margin: 0;
+  }
+
+  #datasetLabelerPanel:not([hidden]) {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  #datasetGrid {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    align-content: start;
+    padding-right: 0.25rem;
+  }
+}
+
+@media (max-width: 767px) {
+  .labeler-iframe {
+    height: 75dvh;
+    min-height: 460px;
+  }
 }
