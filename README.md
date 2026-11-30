@@ -1,4 +1,4 @@
-# AI-VIsion-demo
+# ai-vision
 
 A standalone container detection and training workspace inspired by the PlateLens project structure. It provides a browser UI, FastAPI backend, YOLO26 container training, model-backed image inference, and dataset browsing.
 
@@ -23,7 +23,7 @@ The read-only training observer is available on port `8769` by default. It share
 From the project folder on the server, start the worker and web app independently:
 
 ```bash
-cd /home/bovanmy/AI-VIsion-demo
+cd /home/bovanmy/ai-vision
 docker compose -p ai-vision-training -f docker-compose.training.yml up -d --build
 docker compose -p ai-vision-web -f docker-compose.web.yml up -d --build
 docker compose -p ai-vision-training -f docker-compose.training.yml ps
@@ -128,4 +128,4 @@ CPU OCR can add several seconds per image, especially when whole-image compariso
 
 ### Compare OCR modes manually
 
-Rebuild the `ai-vision-demo` service, open Detect, upload an image with known container numbers, enable PaddleOCR, and select **Three relative ROIs**. Keep **Compare full image** enabled to populate the side-by-side region and number counts. Enter manually checked ISO 6346 numbers in **Verified ground truth** to see exact-match outcomes. Repeat with **Full container** or **Full image** mode while keeping the image and OCR model fixed. Counts and elapsed times are per submitted image; they are not dataset-level accuracy estimates. The UI does not persist these evaluation runs.
+Rebuild the `ai-vision` service, open Detect, upload an image with known container numbers, enable PaddleOCR, and select **Three relative ROIs**. Keep **Compare full image** enabled to populate the side-by-side region and number counts. Enter manually checked ISO 6346 numbers in **Verified ground truth** to see exact-match outcomes. Repeat with **Full container** or **Full image** mode while keeping the image and OCR model fixed. Counts and elapsed times are per submitted image; they are not dataset-level accuracy estimates. The UI does not persist these evaluation runs.

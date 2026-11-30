@@ -2600,7 +2600,7 @@ def start_onnx_export(checkpoint_id: str, request: ExportRequest):
     try:
         import onnx  # noqa: F401
     except ImportError as error:
-        raise HTTPException(503, "ONNX export support is not installed. Rebuild AI-VIsion-demo and try again.") from error
+        raise HTTPException(503, "ONNX export support is not installed. Rebuild ai-vision and try again.") from error
     with _export_lock:
         if _active_export:
             raise HTTPException(409, "An ONNX export is already running")
