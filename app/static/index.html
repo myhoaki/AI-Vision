@@ -6,7 +6,7 @@
   <meta name="text-scale" content="scale">
   <meta name="theme-color" content="#101914">
   <title>AI Vision · Container detection</title>
-  <link rel="stylesheet" href="/static/style.css?v=theme-v1">
+  <link rel="stylesheet" href="/static/style.css?v=theme-v2">
 </head>
 <body>
   <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
@@ -76,6 +76,16 @@
       </div>
 
       <div id="datasetViewerPanel" role="tabpanel" aria-labelledby="dataset-tab-viewer">
+        <div class="card dataset-catalog-card">
+          <div class="catalog-head">
+            <details class="catalog-disclosure">
+              <summary><strong>Dataset catalog statistics</strong></summary>
+              <div id="datasetCatalogStats" class="catalog-stats" aria-live="polite"><p class="muted small">Loading shared dataset statistics…</p></div>
+            </details>
+            <button id="refreshDatasetCatalog" class="button ghost" type="button">Refresh</button>
+          </div>
+        </div>
+
         <div class="dataset-toolbar">
           <label>Search filename<input id="datasetSearch" type="search" placeholder="Filter by filename"></label>
           <label>Filter<select id="datasetFilter"><option value="all">All images</option></select></label>
@@ -85,16 +95,6 @@
             <button id="datasetPrevious" type="button" class="button secondary">Prev</button>
             <span id="datasetPageStatus" class="muted small"></span>
             <button id="datasetNext" type="button" class="button secondary">Next</button>
-          </div>
-        </div>
-
-        <div class="card dataset-catalog-card">
-          <div class="catalog-head">
-            <details class="catalog-disclosure">
-              <summary><strong>Dataset catalog statistics</strong></summary>
-              <div id="datasetCatalogStats" class="catalog-stats" aria-live="polite"><p class="muted small">Loading shared dataset statistics…</p></div>
-            </details>
-            <button id="refreshDatasetCatalog" class="button ghost" type="button">Refresh</button>
           </div>
         </div>
 
