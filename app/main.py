@@ -2759,7 +2759,7 @@ async def proxy_labeler(request: Request, path: str = ""):
                 data=body if body else None,
                 allow_redirects=False,
                 stream=True,
-                timeout=120,
+                timeout=(10, 1800),
             )
         )
     except requests.RequestException as error:

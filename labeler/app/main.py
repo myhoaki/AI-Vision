@@ -749,7 +749,7 @@ def casting_hole_images(sid: str, status: str = "all"):
 
 
 @app.get("/api/casting-holes/{sid}/export")
-def export_casting_hole_annotations(sid: str):
+def export_casting_hole_annotations(sid: str, include_images: bool = False):
     with connect() as db:
         if not db.execute("SELECT 1 FROM text_sessions WHERE id=?", (sid,)).fetchone():
             raise HTTPException(404, "Container crop session not found")
@@ -783,13 +783,17 @@ def export_casting_hole_annotations(sid: str):
                 image_stem = valid_path(row["path"])
                 label_name = f"labels/{image_stem}.txt"
                 archive.writestr(label_name, row["yolo_labels"])
+                if include_images:
+                    crop_source = server_dataset_path(row["cached_crop_path"])
+                    if crop_source.is_file():
+                        archive.write(crop_source, f"images/{image_stem}.png")
                 exported_by_path[row["path"]] = (f"images/{image_stem}.png", label_name, len(row["boxes"]))
             for row in rows:
                 item = exported_by_path.get(row["path"])
                 writer.writerow([item[0] if item else f"images/{row['path']}.png", item[1] if item else "", row["source_path"], row["cached_crop_path"], row["status"], item[2] if item else len(row["boxes"]), row["image_width"] or "", row["image_height"] or "", "yes" if item else "no"])
             archive.writestr("metadata.csv", manifest.getvalue())
             archive.writestr("classes.txt", "0 casting_hole\n")
-            archive.writestr("README.txt", "Casting Holes Labeling label-only export\n\nThis ZIP contains no images. Each labels/<image-path>.txt uses the same image-path stem as its matching images/<image-path>.png and contains normalized YOLO rows: class_id x_center y_center width height. Class 0 is casting_hole. metadata.csv maps exported filenames to the cached crop path already present in the raw dataset. Skipped and unreviewed images are listed but have no exported label. Original source images and classification/detection labels are not included or modified.\n")
+            archive.writestr("README.txt", f"Casting Holes Labeling export ({'images included' if include_images else 'label-only'})\n\n{'This ZIP includes the cached crop images under images/.' if include_images else 'This ZIP contains no images.'} Each labels/<image-path>.txt uses the same image-path stem as its matching images/<image-path>.png and contains normalized YOLO rows: class_id x_center y_center width height. Class 0 is casting_hole. metadata.csv maps exported filenames to the cached crop path already present in the raw dataset. Skipped and unreviewed images are listed but have no exported label. Original source images and classification/detection labels are not included or modified.\n")
         return FileResponse(archive_path, media_type="application/zip", filename=f"casting-holes-{sid}.zip",
                             background=BackgroundTask(archive_path.unlink, missing_ok=True))
     except Exception:
@@ -884,7 +888,7 @@ def bulk_update_container_count(sid: str, data: dict):
 
 
 @app.get("/api/text-sessions/{sid}/container-count-export")
-def export_container_counts(sid: str):
+def export_container_counts(sid: str, include_images: bool = False):
     import csv
     import io
     import zipfile
@@ -903,7 +907,8 @@ def export_container_counts(sid: str):
             if not source.is_file():
                 continue
             writer.writerow([image_path, row["container_count"], "labeled", row["source_path"], row["box_index"]])
-            archive.write(source, image_path)
+            if include_images:
+                archive.write(source, image_path)
         archive.writestr("labels.csv", manifest.getvalue())
     return FileResponse(target, filename=f"container-count-{sid}.zip", media_type="application/zip")
 
@@ -987,12 +992,38 @@ def set_text_current(sid: str, data: dict):
 
 
 @app.get("/api/text-sessions/{sid}/export")
-def export_text_progress(sid: str):
+def export_text_progress(sid: str, include_images: bool = False):
     with connect() as db:
         session = db.execute("SELECT * FROM text_sessions WHERE id=?", (sid,)).fetchone()
         if not session:
             raise HTTPException(404, "Text annotation session not found")
         annotations = [dict(row) for row in db.execute("SELECT * FROM text_annotations WHERE session_id=?", (sid,))]
+    if include_images:
+        archive_path = _temp_zip("text-export-")
+        try:
+            labels = images = 0
+            missing: list[str] = []
+            with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+                archive.writestr("classes.txt", "container_number\n")
+                for row in annotations:
+                    boxes = json.loads(row["boxes"] or "[]")
+                    if row["status"] != "verified" or not boxes or not row["cached_crop_path"]:
+                        continue
+                    valid_path(row["path"])
+                    archive.writestr(f"labels/{row['path']}.txt", _boxes_to_yolo(boxes))
+                    labels += 1
+                    source = server_dataset_path(row["cached_crop_path"])
+                    if source.is_file():
+                        archive.write(source, f"images/{row['path']}.png")
+                        images += 1
+                    else:
+                        missing.append(row["cached_crop_path"])
+                archive.writestr("progress.json", json.dumps({"session": dict(session), "images": annotations, "class_id": 0, "class_name": "container_number"}, indent=2))
+                archive.writestr("export-info.json", json.dumps({"include_images": True, "labels": labels, "images": images, "missing_images": missing}, indent=2))
+            return _zip_download(archive_path, f"text-{sid}-progress.zip")
+        except Exception:
+            archive_path.unlink(missing_ok=True)
+            raise
     target = DATA / f"text-{sid}-progress.json"
     target.write_text(json.dumps({"session": dict(session), "images": annotations, "class_id": 0, "class_name": "container_number"}, indent=2))
     return FileResponse(target, filename=f"text-{sid}-progress.json")
@@ -1087,10 +1118,74 @@ def backup_list(sid: str):
         return [dict(r) for r in db.execute("SELECT id,path,content,created FROM annotation_backups WHERE session_id=? ORDER BY id DESC LIMIT 1000",(sid,))]
 
 
+def _boxes_to_yolo(boxes, class_id: int = 0) -> str:
+    return "".join(
+        f"{class_id} {b[0]:.6f} {b[1]:.6f} {b[2]:.6f} {b[3]:.6f}\n"
+        for b in boxes if isinstance(b, (list, tuple)) and len(b) == 4
+    )
+
+
+def _temp_zip(prefix: str) -> Path:
+    with tempfile.NamedTemporaryFile(prefix=prefix, suffix=".zip", dir=DATA, delete=False) as tmp:
+        return Path(tmp.name)
+
+
+def _zip_download(path: Path, filename: str) -> FileResponse:
+    return FileResponse(path, media_type="application/zip", filename=filename,
+                        background=BackgroundTask(path.unlink, missing_ok=True))
+
+
+def _container_export_zip(sid: str, include_images: bool, include_progress: bool) -> FileResponse:
+    with connect() as db:
+        session = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
+        if not session:
+            raise HTTPException(404, "Session not found")
+        session = dict(session)
+        rows = [dict(r) for r in db.execute("SELECT * FROM images WHERE session_id=?", (sid,))]
+        backups = [dict(r) for r in db.execute("SELECT * FROM annotation_backups WHERE session_id=?", (sid,))] if include_progress else []
+    archive_path = _temp_zip("container-export-")
+    try:
+        labels = images = 0
+        missing: list[str] = []
+        with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+            archive.writestr("classes.txt", f"{session['class_name']}\n")
+            for row in rows:
+                if row["status"] != "verified":
+                    continue
+                boxes = json.loads(row["boxes"] or "[]")
+                if not boxes:
+                    continue
+                rel = valid_path(row["derivative_path"] or row["path"])
+                rel_in = rel[len("images/"):] if rel.startswith("images/") else rel
+                archive.writestr(f"labels/{Path(rel_in).with_suffix('').as_posix()}.txt", _boxes_to_yolo(boxes, session["class_id"]))
+                labels += 1
+                if include_images:
+                    source = server_dataset_path(rel)
+                    if source.is_file():
+                        archive.write(source, f"images/{rel_in}")
+                        images += 1
+                    else:
+                        missing.append(rel)
+            if include_progress:
+                archive.writestr("progress.json", json.dumps({"session": session, "images": rows, "backups": backups}, indent=2))
+            archive.writestr("export-info.json", json.dumps({"include_images": include_images, "labels": labels, "images": images, "missing_images": missing}, indent=2))
+        return _zip_download(archive_path, f"container-{sid}-{'progress' if include_progress else 'yolo'}.zip")
+    except Exception:
+        archive_path.unlink(missing_ok=True)
+        raise
+
+
+@app.get("/api/sessions/{sid}/export-yolo")
+def export_container_yolo(sid: str, include_images: bool = False):
+    return _container_export_zip(sid, include_images, False)
+
+
 @app.get("/api/sessions/{sid}/export")
-def export_db(sid: str):
+def export_db(sid: str, include_images: bool = False):
     with connect() as db:
         if not db.execute("SELECT 1 FROM sessions WHERE id=?",(sid,)).fetchone(): raise HTTPException(404,"Session not found")
+    if include_images:
+        return _container_export_zip(sid, True, True)
     target=DATA/f"{sid}-progress.json"
     with connect() as db:
         target.write_text(json.dumps({"session":dict(db.execute("SELECT * FROM sessions WHERE id=?",(sid,)).fetchone()),"images":[dict(r) for r in db.execute("SELECT * FROM images WHERE session_id=?",(sid,))],"backups":[dict(r) for r in db.execute("SELECT * FROM annotation_backups WHERE session_id=?",(sid,))]},indent=2))
@@ -1232,7 +1327,7 @@ def skip_seal_image(path: str):
 
 
 @app.get("/api/seal/export")
-def export_seal_annotations():
+def export_seal_annotations(include_images: bool = False):
     with connect() as db:
         annotated = [
             dict(row)
@@ -1259,17 +1354,17 @@ def export_seal_annotations():
                 label_name = f"labels/{stem}.txt"
                 image_name = f"images/{rel_path}"
                 boxes = json.loads(row["boxes"]) if row["boxes"] else []
-                exported = False
-                if seal_root is not None:
+                image_exported = False
+                archive.writestr(label_name, row["yolo_labels"])
+                if include_images and seal_root is not None:
                     target = (seal_root / rel_path).resolve()
                     if target.is_relative_to(seal_root) and target.is_file():
                         archive.write(target, image_name)
-                        archive.writestr(label_name, row["yolo_labels"])
-                        exported = True
+                        image_exported = True
                 manifest_entries.append({
                     "path": rel_path,
-                    "image": image_name if exported else None,
-                    "label": label_name if exported else None,
+                    "image": image_name if image_exported else None,
+                    "label": label_name,
                     "boxes": boxes,
                     "box_count": len(boxes),
                     "image_width": row["image_width"],

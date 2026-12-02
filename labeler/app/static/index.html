@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="text-scale" content="scale">
   <title>Container Labeler</title>
-  <link rel="stylesheet" href="static/style.css?v=theme-v1">
+  <link rel="stylesheet" href="static/style.css?v=theme-v2">
 </head>
 <body>
   <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
@@ -31,6 +31,7 @@
           <option value="rejected">Rejected</option>
         </select>
       </label>
+      <label class="check include-images" id="includeImagesHeader" title="Also export the images with the labels"><input type="checkbox" class="includeImages"> Include images</label>
       <button id="export" type="button" class="secondary" disabled>Export progress</button>
     </div>
   </header>
@@ -79,6 +80,7 @@
             <button type="button" class="secondary" id="countTwo">2 Containers</button>
           </div>
           <small id="countLabelStatus">Choose the visible container count. Your choice saves automatically.</small>
+          <label class="check include-images"><input type="checkbox" class="includeImages"> Include images</label>
           <button type="button" id="countExport" class="secondary full">Export labeled crops + CSV</button>
         </div>
 
@@ -95,6 +97,7 @@
             <button type="button" id="textAuto" class="secondary">Auto Label · 2 boxes</button>
           </div>
           <label class="check" id="textTwoContainersLabel"><input id="textTwoContainers" type="checkbox"> 2 containers</label>
+          <label class="check include-images"><input type="checkbox" class="includeImages"> Include images</label>
           <button type="button" id="textExportYolo" class="secondary full">Export verified YOLO</button>
           <details class="sidebar-disclosure">
             <summary>Labeling instructions</summary>
@@ -111,6 +114,7 @@
             <button type="button" id="castingSave" class="verify">Save</button>
             <button type="button" id="castingSkip" class="secondary">Skip</button>
           </div>
+          <label class="check include-images"><input type="checkbox" class="includeImages"> Include images</label>
           <button type="button" id="castingExport" class="secondary full">Export YOLO labels + manifest (ZIP)</button>
           <details class="sidebar-disclosure">
             <summary>Auto-label &amp; zoom defaults</summary>
@@ -129,6 +133,7 @@
             <button type="button" id="sealSave" class="verify">Save</button>
             <button type="button" id="sealSkip" class="secondary">Skip</button>
           </div>
+          <label class="check include-images"><input type="checkbox" class="includeImages"> Include images</label>
           <button type="button" id="sealExport" class="secondary full">Export YOLO labels + manifest (ZIP)</button>
           <p id="sealState" class="casting-state">—</p>
         </div>
@@ -167,11 +172,12 @@
           <label>Class name <input id="className" value="container"></label>
           <label>Class ID <input id="classId" type="number" min="0" value="0"></label>
         </div>
+        <label class="check include-images"><input type="checkbox" class="includeImages"> Include images</label>
         <div class="nav" style="margin-top:8px">
           <button type="button" id="validate">Validate labels</button>
           <button type="button" id="exportYolo">Export YOLO</button>
         </div>
-        <small id="exportHelp">Export copies verified files and labels into images/ and labels/ folders.</small>
+        <small id="exportHelp">Export copies verified labels (and images when "Include images" is ticked) into images/ and labels/ folders.</small>
         <div id="rejectSection" class="disclosure-body" style="margin-top:10px">
           <b>Rejected images</b>
           <label class="check"><input id="permanent" type="checkbox"> Enable permanent deletion</label>
@@ -223,6 +229,6 @@
 
   <script src="static/crop_geometry.js"></script>
   <script src="static/text_region.js?v=review-states-1"></script>
-  <script src="static/app.js?v=theme-v1"></script>
+  <script src="static/app.js?v=theme-v2"></script>
 </body>
 </html>

@@ -456,6 +456,12 @@ kbd {
   width: 100%;
 }
 
+.include-images {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
 .check {
   display: flex;
   gap: 0.5rem;
