@@ -30,6 +30,7 @@ import requests
 from app import dataset_catalog
 from app import inference_pipeline
 from app import job_queue
+from app import onnx_comparison
 from app import training_config
 
 crop_container_region = inference_pipeline.crop_container_region
@@ -56,6 +57,8 @@ _EXPLORER_CACHE_TTL = 300.0
 _THUMB_CACHE_DIR = Path(tempfile.gettempdir()) / "ai-vision-dataset-thumbs"
 _export_lock = threading.Lock()
 _active_export: str | None = None
+_compare_lock = threading.Lock()
+_compare_jobs: dict[str, dict[str, Any]] = {}
 OBSERVABILITY_ONLY = os.getenv("OBSERVABILITY_ONLY", "0").lower() in {"1", "true", "yes"}
 LABELER_DB = Path(os.getenv("LABELER_DB", "/labeler-data/container-labeler.sqlite3"))
 LABELER_UPSTREAM = os.getenv("LABELER_UPSTREAM", "http://labeler:8765").rstrip("/")
@@ -2730,6 +2733,376 @@ def recover_jobs():
                     save_export(export)
             except (OSError, ValueError):
                 continue
+
+
+class CompareRunRequest(BaseModel):
+    modelIds: list[str] = Field(..., min_length=2)
+    datasetId: str = Field(..., min_length=1)
+    confidence: float = Field(default=0.25, ge=0.01, le=0.95)
+    maxImages: int | None = Field(default=100, ge=1, le=20000)
+
+
+def _compare_models() -> list[dict[str, Any]]:
+    models: list[dict[str, Any]] = []
+    for item in list_onnx_models():
+        arch = ""
+        cp_id = str(item.get("checkpointId") or "")
+        match = re.fullmatch(r"([a-f0-9]{32})-(best|last)", cp_id)
+        if match:
+            try:
+                job = read_job(match.group(1))
+                arch = format_architecture_label(job.get("baseModel"), "YOLO")
+            except HTTPException:
+                pass
+        if not arch:
+            arch = format_architecture_label(item.get("filename"), "YOLO ONNX")
+            if arch.lower() in {"model", "best"}:
+                arch = "YOLO ONNX"
+        models.append({
+            **item,
+            "architecture": arch,
+            "inputResolution": int(item.get("imageSize") or 640),
+        })
+    return models
+
+
+def _catalog_split_map() -> dict[str, str]:
+    db_path = dataset_catalog_path()
+    if not db_path.is_file():
+        return {}
+    try:
+        with open_dataset_catalog(read_only=True) as db:
+            rows = db.execute(
+                """SELECT s.source_path, a.split
+                   FROM image_sources s
+                   JOIN split_assignments a ON a.group_key = s.group_key
+                   WHERE s.active = 1"""
+            ).fetchall()
+    except sqlite3.Error:
+        return {}
+    mapping: dict[str, str] = {}
+    root_prefix = str(DATASET_ROOT).rstrip("/") + "/"
+    for source_path, split in rows:
+        rel = str(source_path)
+        if rel.startswith(root_prefix):
+            rel = rel[len(root_prefix):]
+        mapping[rel] = str(split)
+    return mapping
+
+
+def _build_compare_dataset_entries(dataset_id: str) -> tuple[str, list[dict[str, Any]]]:
+    index = dataset_explorer_index()
+    split_map = _catalog_split_map() if dataset_id in {"container_test_split", "container_val_split"} else {}
+    target_split = "test" if dataset_id == "container_test_split" else "validation" if dataset_id == "container_val_split" else None
+
+    if dataset_id not in {"container_test_split", "container_val_split", "container_all"}:
+        raise HTTPException(404, "Selected test dataset not found")
+
+    items: list[dict[str, Any]] = []
+    for relative, _name, _fold, status, _count, boxes, _error, _cc in index["entries"]:
+        if status == "invalid":
+            continue
+        if target_split is not None and split_map.get(relative) != target_split:
+            continue
+        file_path = safe_dataset_path(relative)
+        if not file_path.is_file():
+            continue
+        items.append({
+            "path": relative,
+            "filePath": str(file_path),
+            "gtBoxes": list(boxes),
+        })
+
+    label_map = {
+        "container_test_split": "Container Detection · Test Split",
+        "container_val_split": "Container Detection · Validation Split",
+        "container_all": "Container Detection · All Images",
+    }
+    return label_map[dataset_id], items
+
+
+@app.get("/api/compare/options")
+def compare_options():
+    index = dataset_explorer_index()
+    split_map = _catalog_split_map()
+    split_counts = {"test": {"total": 0, "annotated": 0, "negative": 0}, "validation": {"total": 0, "annotated": 0, "negative": 0}}
+    all_counts = {"total": 0, "annotated": 0, "negative": 0}
+    for relative, _name, _fold, status, count, _boxes, _error, _cc in index["entries"]:
+        if status == "invalid":
+            continue
+        bucket = "annotated" if count > 0 else "negative"
+        all_counts["total"] += 1
+        all_counts[bucket] += 1
+        split = split_map.get(relative)
+        if split in split_counts:
+            split_counts[split]["total"] += 1
+            split_counts[split][bucket] += 1
+
+    datasets: list[dict[str, Any]] = []
+    if split_counts["test"]["total"] > 0:
+        datasets.append({"id": "container_test_split", "name": "Container Detection · Test Split", **split_counts["test"]})
+    if split_counts["validation"]["total"] > 0:
+        datasets.append({"id": "container_val_split", "name": "Container Detection · Validation Split", **split_counts["validation"]})
+    datasets.append({"id": "container_all", "name": "Container Detection · All Images", **all_counts})
+    return {"models": _compare_models(), "datasets": datasets}
+
+
+def _strip_compare_run_detail(run: dict[str, Any]) -> dict[str, Any]:
+    results = run.get("results") or []
+    image_paths = run.get("imagePaths") or []
+    summary_results = [{"model": r["model"], "metrics": r["metrics"]} for r in results]
+    images_meta: list[dict[str, Any]] = []
+    gt_by_image = results[0].get("gtByImage", {}) if results else {}
+    for path in image_paths:
+        gt_boxes = gt_by_image.get(path) or []
+        per_model = {}
+        has_error = False
+        for r in results:
+            entry = (r.get("perImage") or {}).get(path) or {"tp": 0, "fp": 0, "fn": len(gt_boxes)}
+            per_model[r["model"]["id"]] = {"tp": entry["tp"], "fp": entry["fp"], "fn": entry["fn"]}
+            if entry["fp"] > 0 or entry["fn"] > 0:
+                has_error = True
+        images_meta.append({
+            "path": path,
+            "gtCount": len(gt_boxes),
+            "isNegative": len(gt_boxes) == 0,
+            "hasError": has_error,
+            "models": per_model,
+        })
+    return {
+        "id": run.get("id"),
+        "status": run.get("status"),
+        "datasetId": run.get("datasetId"),
+        "datasetName": run.get("datasetName"),
+        "confidence": run.get("confidence"),
+        "imageCount": run.get("imageCount"),
+        "annotatedCount": run.get("annotatedCount"),
+        "negativeCount": run.get("negativeCount"),
+        "createdAt": run.get("createdAt"),
+        "finishedAt": run.get("finishedAt"),
+        "progress": run.get("progress"),
+        "error": run.get("error"),
+        "results": summary_results,
+        "images": images_meta,
+    }
+
+
+def _run_compare_worker(
+    run_id: str,
+    model_descriptors: list[dict[str, Any]],
+    dataset_id: str,
+    dataset_name: str,
+    image_items: list[dict[str, Any]],
+    confidence: float,
+    cancel_event: threading.Event,
+) -> None:
+    total_models = len(model_descriptors)
+    total_images = len(image_items)
+    run_payload: dict[str, Any] = {
+        "id": run_id,
+        "status": "running",
+        "datasetId": dataset_id,
+        "datasetName": dataset_name,
+        "confidence": confidence,
+        "imageCount": total_images,
+        "annotatedCount": sum(1 for x in image_items if x["gtBoxes"]),
+        "negativeCount": sum(1 for x in image_items if not x["gtBoxes"]),
+        "imagePaths": [x["path"] for x in image_items],
+        "createdAt": utc_now(),
+        "finishedAt": None,
+        "progress": {
+            "completedModels": 0,
+            "totalModels": total_models,
+            "currentModel": model_descriptors[0]["name"] if model_descriptors else None,
+            "currentImage": 0,
+            "totalImages": total_images,
+            "percent": 0,
+        },
+        "results": [],
+        "error": None,
+    }
+    with _compare_lock:
+        _compare_jobs[run_id] = {"payload": run_payload, "cancel": cancel_event}
+
+    try:
+        results: list[dict[str, Any]] = []
+        for idx, descriptor in enumerate(model_descriptors):
+            if cancel_event.is_set():
+                raise onnx_comparison.BenchmarkCancelled("Comparison cancelled")
+            _, session, loaded_desc = load_inference_session(descriptor["id"])
+            merged_desc = {**loaded_desc, "architecture": descriptor.get("architecture")}
+
+            def on_progress(done_img: int, tot_img: int, m_idx: int = idx, m_name: str = descriptor["name"]) -> None:
+                overall = ((m_idx + (done_img / max(1, tot_img))) / max(1, total_models)) * 100.0
+                with _compare_lock:
+                    run_payload["progress"] = {
+                        "completedModels": m_idx,
+                        "totalModels": total_models,
+                        "currentModel": m_name,
+                        "currentImage": done_img,
+                        "totalImages": tot_img,
+                        "percent": round(overall, 1),
+                    }
+
+            on_progress(0, total_images)
+            result = onnx_comparison.benchmark_onnx_model(
+                image_items,
+                session,
+                merged_desc,
+                conf_threshold=confidence,
+                cancel_event=cancel_event,
+                progress_callback=on_progress,
+            )
+            results.append(result)
+            with _compare_lock:
+                run_payload["results"] = list(results)
+                run_payload["progress"]["completedModels"] = idx + 1
+
+        with _compare_lock:
+            run_payload["status"] = "completed"
+            run_payload["finishedAt"] = utc_now()
+            run_payload["progress"]["percent"] = 100.0
+            run_payload["progress"]["currentModel"] = None
+            onnx_comparison.save_comparison_run(RUNS_DIR, run_payload)
+    except onnx_comparison.BenchmarkCancelled as exc:
+        with _compare_lock:
+            run_payload["status"] = "cancelled"
+            run_payload["finishedAt"] = utc_now()
+            run_payload["error"] = str(exc)
+            onnx_comparison.save_comparison_run(RUNS_DIR, run_payload)
+    except Exception as exc:
+        with _compare_lock:
+            run_payload["status"] = "failed"
+            run_payload["finishedAt"] = utc_now()
+            run_payload["error"] = str(exc)[:300]
+            onnx_comparison.save_comparison_run(RUNS_DIR, run_payload)
+
+
+@app.post("/api/compare/runs")
+def start_compare_run(request: CompareRunRequest):
+    if OBSERVABILITY_ONLY:
+        raise HTTPException(403, "Read-only instance cannot start comparison runs")
+    unique_ids = list(dict.fromkeys(request.modelIds))
+    if len(unique_ids) < 2:
+        raise HTTPException(400, "Select at least 2 distinct ONNX models to compare")
+
+    available = {m["id"]: m for m in _compare_models()}
+    selected_models: list[dict[str, Any]] = []
+    for mid in unique_ids:
+        if mid not in available:
+            raise HTTPException(404, f"Selected ONNX model not found: {mid}")
+        selected_models.append(available[mid])
+
+    dataset_name, items = _build_compare_dataset_entries(request.datasetId)
+    if not items:
+        raise HTTPException(400, "Selected test dataset contains no valid images")
+
+    if request.maxImages is not None and len(items) > request.maxImages:
+        items = random.Random(42).sample(items, request.maxImages)
+        items.sort(key=lambda item: item["path"])
+
+    run_id = uuid.uuid4().hex
+    cancel_event = threading.Event()
+    thread = threading.Thread(
+        target=_run_compare_worker,
+        args=(run_id, selected_models, request.datasetId, dataset_name, items, request.confidence, cancel_event),
+        daemon=True,
+    )
+    thread.start()
+    return {"id": run_id, "status": "running", "imageCount": len(items), "modelCount": len(selected_models)}
+
+
+@app.get("/api/compare/runs")
+def list_compare_runs():
+    saved = {row["id"]: row for row in onnx_comparison.list_comparison_runs(RUNS_DIR)}
+    with _compare_lock:
+        for run_id, job in _compare_jobs.items():
+            payload = job["payload"]
+            if payload.get("status") == "running" or run_id not in saved:
+                saved[run_id] = {
+                    "id": payload["id"],
+                    "status": payload["status"],
+                    "datasetId": payload["datasetId"],
+                    "datasetName": payload["datasetName"],
+                    "confidence": payload["confidence"],
+                    "imageCount": payload["imageCount"],
+                    "annotatedCount": payload["annotatedCount"],
+                    "negativeCount": payload["negativeCount"],
+                    "createdAt": payload["createdAt"],
+                    "finishedAt": payload.get("finishedAt"),
+                    "models": [r.get("model") for r in (payload.get("results") or [])],
+                    "progress": payload.get("progress"),
+                    "error": payload.get("error"),
+                }
+    ordered = sorted(saved.values(), key=lambda r: r.get("createdAt") or "", reverse=True)
+    return {"runs": ordered}
+
+
+@app.get("/api/compare/runs/{run_id}")
+def get_compare_run(run_id: str):
+    if not re.fullmatch(r"[a-f0-9]{32}", run_id):
+        raise HTTPException(400, "Invalid comparison run ID")
+    with _compare_lock:
+        job = _compare_jobs.get(run_id)
+        if job is not None:
+            return _strip_compare_run_detail(job["payload"])
+    loaded = onnx_comparison.load_comparison_run(RUNS_DIR, run_id)
+    if loaded is None:
+        raise HTTPException(404, "Comparison run not found")
+    return _strip_compare_run_detail(loaded)
+
+
+@app.get("/api/compare/runs/{run_id}/image")
+def get_compare_run_image(run_id: str, path: str):
+    if not re.fullmatch(r"[a-f0-9]{32}", run_id):
+        raise HTTPException(400, "Invalid comparison run ID")
+    run: dict[str, Any] | None = None
+    with _compare_lock:
+        job = _compare_jobs.get(run_id)
+        if job is not None:
+            run = job["payload"]
+    if run is None:
+        run = onnx_comparison.load_comparison_run(RUNS_DIR, run_id)
+    if run is None:
+        raise HTTPException(404, "Comparison run not found")
+    results = run.get("results") or []
+    if not results:
+        raise HTTPException(404, "No model results available for this run")
+    gt_boxes = (results[0].get("gtByImage") or {}).get(path)
+    if gt_boxes is None:
+        raise HTTPException(404, "Image not found in comparison run")
+    models_data = {
+        r["model"]["id"]: (r.get("perImage") or {}).get(path) or {"predictions": [], "missedGtIndices": list(range(len(gt_boxes))), "tp": 0, "fp": 0, "fn": len(gt_boxes)}
+        for r in results
+    }
+    return {"path": path, "gtBoxes": gt_boxes, "models": models_data}
+
+
+@app.post("/api/compare/runs/{run_id}/cancel")
+def cancel_compare_run(run_id: str):
+    if not re.fullmatch(r"[a-f0-9]{32}", run_id):
+        raise HTTPException(400, "Invalid comparison run ID")
+    with _compare_lock:
+        job = _compare_jobs.get(run_id)
+        if job is None:
+            raise HTTPException(404, "Active comparison run not found")
+        job["cancel"].set()
+    return {"id": run_id, "cancelling": True}
+
+
+@app.delete("/api/compare/runs/{run_id}")
+def delete_compare_run(run_id: str):
+    if not re.fullmatch(r"[a-f0-9]{32}", run_id):
+        raise HTTPException(400, "Invalid comparison run ID")
+    with _compare_lock:
+        job = _compare_jobs.get(run_id)
+        if job is not None and job["payload"].get("status") == "running":
+            raise HTTPException(409, "Cannot delete a running comparison")
+        _compare_jobs.pop(run_id, None)
+    target = onnx_comparison.comparison_file(RUNS_DIR, run_id)
+    if target.is_file():
+        target.unlink()
+    return {"deleted": True, "id": run_id}
 
 
 @app.get("/labeler")

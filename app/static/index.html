@@ -6,7 +6,7 @@
   <meta name="text-scale" content="scale">
   <meta name="theme-color" content="#101914">
   <title>AI Vision · Container detection</title>
-  <link rel="stylesheet" href="/static/style.css?v=theme-v2">
+  <link rel="stylesheet" href="/static/style.css?v=compare-v1">
 </head>
 <body>
   <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
@@ -17,6 +17,7 @@
       <button type="button" class="tab" data-view="dataset">Dataset</button>
       <button type="button" class="tab" data-view="train">Train model</button>
       <button type="button" class="tab" data-view="models">Model Explorer</button>
+      <button type="button" class="tab" data-view="compare">Compare</button>
     </nav>
     <div class="top-meta">
       <span class="dataset-pill"><strong id="heroImageCount">—</strong> images</span>
@@ -317,9 +318,151 @@
         <dl id="modelDetailsContent" class="model-details-list"></dl>
       </dialog>
     </section>
+
+    <section id="view-compare" class="view" hidden>
+      <div class="section-heading compact">
+        <div>
+          <h2>ONNX Model Comparison <small class="muted">Lab benchmark &amp; visual error analysis</small></h2>
+          <p class="muted small">Compare 2 or more ONNX models on the exact same labeled test images (including negatives).</p>
+        </div>
+        <div class="compare-saved-bar">
+          <select id="compareSavedSelect" aria-label="Saved comparison runs"><option value="">Saved runs…</option></select>
+          <button id="compareDeleteSaved" type="button" class="button ghost" disabled>Delete</button>
+          <button id="compareRefreshOptions" type="button" class="button secondary">Refresh</button>
+        </div>
+      </div>
+
+      <div class="compare-setup-grid">
+        <div class="card">
+          <div class="card-title">
+            <h3>1. Select Models &amp; Test Dataset</h3>
+            <span id="compareSelectionBadge" class="count-badge">0 selected</span>
+          </div>
+          <div id="compareModelList" class="compare-model-list" aria-label="Available ONNX models"></div>
+          <div class="control-row">
+            <label>Test dataset<select id="compareDatasetSelect"></select></label>
+            <label>Max test images
+              <select id="compareMaxImages">
+                <option value="50">50 images</option>
+                <option value="100" selected>100 images</option>
+                <option value="200">200 images</option>
+                <option value="">All images</option>
+              </select>
+            </label>
+          </div>
+          <div class="control-row">
+            <label>Confidence threshold <span id="compareConfidenceLabel">0.25</span>
+              <input id="compareConfidence" type="range" min="0.05" max="0.90" step="0.05" value="0.25">
+            </label>
+            <div class="compare-run-actions">
+              <button id="startCompareRun" type="button" class="button primary" disabled>Run comparison</button>
+              <button id="cancelCompareRun" type="button" class="button secondary" disabled>Cancel</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" id="compareProgressCard">
+          <div class="card-title">
+            <h3>2. Benchmark Progress</h3>
+            <span id="compareStatusPill" class="pill">Idle</span>
+          </div>
+          <p id="compareProgressText" class="muted small">Select at least 2 ONNX models and a test dataset to begin.</p>
+          <progress id="compareProgressBar" max="100" value="0"></progress>
+          <div id="compareRunSummary" class="split-counts"></div>
+        </div>
+      </div>
+
+      <div id="compareDashboard" hidden>
+        <div class="card compare-table-card">
+          <div class="card-title">
+            <h3>Comparison Results</h3>
+            <span id="compareTableMeta" class="muted small"></span>
+          </div>
+          <div class="explorer-table-wrap">
+            <table class="model-explorer-table compare-table">
+              <thead>
+                <tr>
+                  <th>Model</th>
+                  <th>Res</th>
+                  <th>mAP50</th>
+                  <th>mAP50-95</th>
+                  <th>Precision</th>
+                  <th>Recall</th>
+                  <th>F1</th>
+                  <th>Avg Latency (Total / Raw)</th>
+                  <th>P95</th>
+                  <th>FPS</th>
+                  <th>Size</th>
+                </tr>
+              </thead>
+              <tbody id="compareTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="compare-charts">
+          <section class="chart-panel">
+            <h5>Accuracy Comparison (mAP50 · mAP50-95 · F1)</h5>
+            <canvas id="compareChartAccuracy" width="520" height="210"></canvas>
+          </section>
+          <section class="chart-panel">
+            <h5>Inference Speed (Avg &amp; P95 ms/image)</h5>
+            <canvas id="compareChartSpeed" width="520" height="210"></canvas>
+          </section>
+          <section class="chart-panel">
+            <h5>Accuracy vs Latency (mAP50 vs ms)</h5>
+            <canvas id="compareChartTradeoff" width="520" height="210"></canvas>
+          </section>
+        </div>
+      </div>
+
+      <div id="compareVisualSection" class="card" hidden>
+        <div class="card-title">
+          <h3>Visual Side-by-Side Comparison</h3>
+          <div class="compare-legend">
+            <span class="legend-item legend-gt">Ground Truth</span>
+            <span class="legend-item legend-tp">TP Match</span>
+            <span class="legend-item legend-fp">FP (False Positive)</span>
+            <span class="legend-item legend-fn">Miss (False Negative)</span>
+          </div>
+        </div>
+        <div class="compare-visual-controls">
+          <label>Filter images
+            <select id="compareImageFilter">
+              <option value="all">All images</option>
+              <option value="errors">Errors / Disagreements</option>
+              <option value="negative">Negative images</option>
+            </select>
+          </label>
+          <label class="compare-image-picker">Test image
+            <select id="compareImageSelect"></select>
+          </label>
+          <div class="compare-nav-pair">
+            <button id="comparePrevImage" type="button" class="button secondary">Prev</button>
+            <button id="compareNextImage" type="button" class="button secondary">Next</button>
+          </div>
+          <label>Model A <select id="compareModelA"></select></label>
+          <label>Model B <select id="compareModelB"></select></label>
+        </div>
+        <div class="compare-visual-grid">
+          <div class="compare-panel">
+            <div class="compare-panel-head"><strong>Ground Truth</strong><span id="compareMetaGt" class="pill">—</span></div>
+            <div class="compare-canvas-box"><canvas id="compareCanvasGt"></canvas></div>
+          </div>
+          <div class="compare-panel">
+            <div class="compare-panel-head"><strong id="compareTitleA">Model A</strong><span id="compareMetaA" class="pill">—</span></div>
+            <div class="compare-canvas-box"><canvas id="compareCanvasA"></canvas></div>
+          </div>
+          <div class="compare-panel">
+            <div class="compare-panel-head"><strong id="compareTitleB">Model B</strong><span id="compareMetaB" class="pill">—</span></div>
+            <div class="compare-canvas-box"><canvas id="compareCanvasB"></canvas></div>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <div id="toast" role="status" class="toast" hidden></div>
-  <script src="/static/app.js?v=theme-v2"></script>
+  <script src="/static/app.js?v=compare-v1"></script>
 </body>
 </html>
