@@ -2743,10 +2743,15 @@ async def proxy_labeler(request: Request, path: str = ""):
     if request.url.query:
         target_url = f"{target_url}?{request.url.query}"
 
+    is_labeler_ui = path == "" or path.startswith("static/")
+    skip_req_headers = _HOP_BY_HOP_HEADERS | {"host", "content-length"}
+    if is_labeler_ui:
+        skip_req_headers = skip_req_headers | {"if-none-match", "if-modified-since"}
+
     forward_headers = {
         key: value
         for key, value in request.headers.items()
-        if key.lower() not in _HOP_BY_HOP_HEADERS and key.lower() not in {"host", "content-length"}
+        if key.lower() not in skip_req_headers
     }
     body = await request.body()
 
@@ -2765,14 +2770,20 @@ async def proxy_labeler(request: Request, path: str = ""):
     except requests.RequestException as error:
         raise HTTPException(502, "Labeler service is unavailable") from error
 
+    skip_resp_headers = _HOP_BY_HOP_HEADERS | {"content-encoding", "content-length"}
+    if is_labeler_ui:
+        skip_resp_headers = skip_resp_headers | {"etag", "last-modified", "cache-control"}
+
     response_headers = {
         key: value
         for key, value in upstream_response.headers.items()
-        if key.lower() not in _HOP_BY_HOP_HEADERS and key.lower() not in {"content-encoding", "content-length"}
+        if key.lower() not in skip_resp_headers
     }
+    if is_labeler_ui:
+        response_headers["cache-control"] = "no-store, no-cache, must-revalidate"
     media_type = upstream_response.headers.get("content-type")
 
-    if request.method == "HEAD":
+    if request.method == "HEAD" or upstream_response.status_code == 304:
         upstream_response.close()
         return Response(status_code=upstream_response.status_code, headers=response_headers, media_type=media_type)
 
