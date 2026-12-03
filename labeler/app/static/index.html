@@ -15,8 +15,8 @@
     <div class="controls">
       <label class="task-picker">Task
         <select id="taskSelector">
-          <option value="container">Container Detection</option>
-          <option value="text">Text Region Detection</option>
+          <option value="container">Container Labeling</option>
+          <option value="text">Text Region Labeling</option>
           <option value="count">Container Count Classification</option>
           <option value="casting">Casting Holes Labeling</option>
           <option value="seal">Seal Labeling</option>
@@ -25,9 +25,9 @@
       <label class="task-picker" for="filter">
         <span class="visually-hidden">Filter status</span>
         <select id="filter" aria-label="Filter images by status">
-          <option value="unreviewed">Unreviewed</option>
           <option value="all">All images</option>
-          <option value="verified">Verified</option>
+          <option value="unreviewed">Unreviewed</option>
+          <option value="annotated">Annotated</option>
           <option value="rejected">Rejected</option>
         </select>
       </label>
@@ -59,7 +59,7 @@
       </div>
       <div class="status">
         <span id="position">0 / 0</span>
-        <span id="counts">0 unreviewed · 0 verified · 0 rejected</span>
+        <span id="counts">0 unreviewed · 0 annotated · 0 rejected</span>
         <span id="boxCount">0 boxes</span>
         <span id="imageStatus">—</span>
       </div>
@@ -69,7 +69,7 @@
       <div class="aside-primary">
         <h3 id="sideTitle">Review containers</h3>
         <div id="containerActions" class="actions">
-          <button type="button" class="verify" id="verify">✓ Verify <kbd>V</kbd></button>
+          <button type="button" class="verify" id="verify">✓ Annotate <kbd>V</kbd></button>
           <button type="button" class="reject" id="reject">✕ Reject <kbd>R</kbd></button>
         </div>
         <label class="check" id="fastVerifyLabel"><input id="fastVerify" type="checkbox"> Fast verify</label>
@@ -86,7 +86,7 @@
 
         <div id="textActions" class="text-actions" hidden>
           <div class="actions">
-            <button type="button" class="verify" id="verifyText">✓ Verify</button>
+            <button type="button" class="verify" id="verifyText">✓ Annotate</button>
             <button type="button" class="reject" id="rejectText">✕ Reject</button>
           </div>
           <div class="text-auto-row">
@@ -111,8 +111,8 @@
           <small>2-container crops · draw or auto-place hole boxes.</small>
           <button type="button" id="castingAuto" class="secondary full">Auto Label · 2 boxes</button>
           <div class="actions casting-save-actions">
-            <button type="button" id="castingSave" class="verify">Save</button>
-            <button type="button" id="castingSkip" class="secondary">Skip</button>
+            <button type="button" id="castingSave" class="verify">✓ Annotate</button>
+            <button type="button" id="castingSkip" class="reject">✕ Reject</button>
           </div>
           <label class="check include-images"><input type="checkbox" class="includeImages"> Include images</label>
           <button type="button" id="castingExport" class="secondary full">Export YOLO labels + manifest (ZIP)</button>
@@ -130,8 +130,8 @@
         <div id="sealActions" class="casting-actions" hidden>
           <small>Draw bounding boxes around seals (class 0: seal).</small>
           <div class="actions casting-save-actions">
-            <button type="button" id="sealSave" class="verify">Save</button>
-            <button type="button" id="sealSkip" class="secondary">Skip</button>
+            <button type="button" id="sealSave" class="verify">✓ Annotate</button>
+            <button type="button" id="sealSkip" class="reject">✕ Reject</button>
           </div>
           <label class="check include-images"><input type="checkbox" class="includeImages"> Include images</label>
           <button type="button" id="sealExport" class="secondary full">Export YOLO labels + manifest (ZIP)</button>
@@ -229,6 +229,6 @@
 
   <script src="static/crop_geometry.js"></script>
   <script src="static/text_region.js?v=review-states-1"></script>
-  <script src="static/app.js?v=theme-v2"></script>
+  <script src="static/app.js?v=theme-v3"></script>
 </body>
 </html>
