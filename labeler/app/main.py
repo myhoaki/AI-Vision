@@ -1395,6 +1395,6 @@ def export_seal_annotations(include_images: bool = False):
 
 
 @app.get("/")
-def home(): return FileResponse(ROOT/"static"/"index.html")
+def home(): return FileResponse(ROOT/"static"/"index.html", headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
 
 app.mount("/static",StaticFiles(directory=ROOT/"static"),name="static")
